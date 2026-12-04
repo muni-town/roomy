@@ -109,9 +109,9 @@ function streamsIn(db: Database, only: string | undefined): string[] {
 
 /** One stream's log rows, in `idx` order, one at a time.
  *
- * A stream is as long as its space's whole history, and both modes walk every
- * entry of it; yielding rows rather than collecting them keeps either mode's
- * memory flat in the length of the log instead of proportional to it. */
+ * Only the audit reads this way: it writes nothing, so a cursor that stays open
+ * across the walk costs nothing. The write mode reads pages for the reason
+ * {@link eventPage} gives. */
 function iterateEvents(db: Database, stream: string): IterableIterator<EventRow> {
   return db
     .query<EventRow, [string]>(
@@ -121,6 +121,29 @@ function iterateEvents(db: Database, stream: string): IterableIterator<EventRow>
         order by idx`,
     )
     .iterate(stream);
+}
+
+/** Entries per page — the batch size the write path appends in. */
+const WRITE_PAGE = 500;
+
+/** One page of a stream's log, in `idx` order, starting after `after`.
+ *
+ * The write mode reads a page and finishes it before writing, rather than
+ * holding a cursor open: with a read cursor live, this connection's write
+ * transaction is an upgrade, and SQLite refuses it with `SQLITE_BUSY_SNAPSHOT`
+ * the moment the live appserver commits in between — a refusal the busy
+ * timeout does not retry, so it surfaces as `database is locked` on every
+ * attempt. */
+function eventPage(db: Database, stream: string, after: number): EventRow[] {
+  return db
+    .query<EventRow, [string, number, number]>(
+      `select idx, user, payload, received_at, created_at
+         from stream_events
+        where stream_id = ? and idx > ?
+        order by idx
+        limit ?`,
+    )
+    .all(stream, after, WRITE_PAGE);
 }
 
 // ── audit ────────────────────────────────────────────────────────────────
@@ -388,26 +411,25 @@ export async function runBackfill(
     for (const stream of streamsIn(db, opts.stream)) {
       let events = 0;
       let changes = 0;
-      const batch: LoggedEvent[] = [];
-      const flush = async (): Promise<void> => {
-        if (batch.length === 0) return;
-        if (!opts.dryRun) await writeRecordChanges(sql, stream as StreamDid, batch);
+      let after = -1;
+      for (;;) {
+        const rows = eventPage(db, stream, after);
+        if (rows.length === 0) break;
+        const batch = rows.map(loggedFromRow);
+        events += batch.length;
+        // The feed is written in the same batch sizes the write path uses, so a
+        // crash mid-script leaves whole batches behind and a re-run completes
+        // them.
+        if (!opts.dryRun) {
+          await writeRecordChanges(sql, stream as StreamDid, batch);
+        }
         changes += batch.reduce(
           (n, entry) => n + feedRows(entry, stream as StreamDid).length,
           0,
         );
-        batch.length = 0;
-      };
-
-      for (const row of iterateEvents(db, stream)) {
-        batch.push(loggedFromRow(row));
-        events++;
-        // The feed is written in the same batch sizes the write path uses, so a
-        // crash mid-script leaves whole batches behind and a re-run completes
-        // them.
-        if (batch.length >= 500) await flush();
+        after = rows[rows.length - 1]!.idx;
+        if (rows.length < WRITE_PAGE) break;
       }
-      await flush();
 
       const summary = { stream, events, changes };
       report.streams.push(summary);

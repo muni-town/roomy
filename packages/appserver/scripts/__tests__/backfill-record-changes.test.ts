@@ -455,4 +455,32 @@ describe("the write mode", () => {
     db.close();
     expect(rows).toBe(first.report.changes);
   }, 30_000);
+
+  test("a stream longer than one page is written through every page", async () => {
+    // Three page boundaries and a partial one: `idx` paging has to cover the
+    // log exactly once, with nothing doubled and nothing skipped.
+    const many = Array.from({ length: 1200 }, (_, idx) =>
+      logged(eventOf("space.roomy.message.createMessage.v0"), idx),
+    );
+    await buildEvents(many, { feed: false });
+
+    const { report, exitCode } = await runBackfill({
+      eventsPath,
+      dryRun: false,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(report.streams[0]!.events).toBe(1200);
+    const db = new Database(eventsPath, { readonly: true });
+    const covered = db
+      .query<{ entries: number }, []>(
+        "select count(distinct idx) as entries from record_changes",
+      )
+      .get()!.entries;
+    db.close();
+    expect(covered).toBe(1200);
+
+    const after = await verify();
+    expect(after.exitCode).toBe(0);
+  }, 60_000);
 });
