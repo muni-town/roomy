@@ -36,6 +36,12 @@
  *
  * Run while the appserver is stopped, or expect SQLITE_BUSY retries — both modes
  * set a busy timeout.
+
+ * Both modes read one stream's rows through an iterator and write their report
+ * as each stream finishes, so the memory they need is the length of an entry,
+ * not of the log, and a run that is cut short still says which streams it
+ * finished. The text report carries at most {@link EMITTED_GAP_LINES} gap lines
+ * per stream; `--json` is the document that holds all of them.
  *
  * A follower that has already committed a cursor will never read the rows this
  * script inserts below it: the worker asks the feed for `idx > cursor`. Running
@@ -101,7 +107,12 @@ function streamsIn(db: Database, only: string | undefined): string[] {
     .map((row) => row.stream_id);
 }
 
-function eventsIn(db: Database, stream: string): EventRow[] {
+/** One stream's log rows, in `idx` order, one at a time.
+ *
+ * A stream is as long as its space's whole history, and both modes walk every
+ * entry of it; yielding rows rather than collecting them keeps either mode's
+ * memory flat in the length of the log instead of proportional to it. */
+function iterateEvents(db: Database, stream: string): IterableIterator<EventRow> {
   return db
     .query<EventRow, [string]>(
       `select idx, user, payload, received_at, created_at
@@ -109,7 +120,7 @@ function eventsIn(db: Database, stream: string): EventRow[] {
         where stream_id = ?
         order by idx`,
     )
-    .all(stream);
+    .iterate(stream);
 }
 
 // ── audit ────────────────────────────────────────────────────────────────
@@ -139,6 +150,27 @@ export interface AuditOptions {
   stream?: string;
 }
 
+/** How many gap lines one stream's emitted block carries.
+ *
+ * A feed that is missing its history has one gap per entry, and the text
+ * report exists to be read: past this many lines the block is a sample plus a
+ * count, and `--json` is the way to get every entry. */
+const EMITTED_GAP_LINES = 100;
+
+/** How a caller receives an audit while it runs. */
+export interface VerifyIo {
+  /** Called with one stream's block as soon as that stream is audited, so a
+   *  long audit reports as it goes instead of building one document. */
+  emit?: (text: string) => void;
+  /** Keep every gap on the returned report. Defaults to true; a caller that
+   *  already emitted the blocks does not need them, and a feed that is missing
+   *  its whole history has one gap per entry. */
+  retainGaps?: boolean;
+  /** Gap entries one stream's emitted block carries. Defaults to
+   *  {@link EMITTED_GAP_LINES}; every gap is still counted. */
+  gapLines?: number;
+}
+
 /** Whether a table exists, so a log without the feed reads as all-gaps. */
 function hasTable(db: Database, name: string): boolean {
   const row = db
@@ -149,40 +181,65 @@ function hasTable(db: Database, name: string): boolean {
   return row?.n === 1;
 }
 
-/** The `ord` values the feed holds per `idx`, for one stream. */
-function feedOrds(db: Database, stream: string): Map<number, number[]> {
-  const out = new Map<number, number[]>();
+/** The feed's `idx → ord` groups for one stream, in `idx` order, one at a time.
+ *
+ * The audit walks the log in the same order, so the two cursors advance
+ * together and the feed for a stream is never held in memory either. */
+function* feedOrdsByIndex(
+  db: Database,
+  stream: string,
+): Generator<{ idx: number; ords: number[] }> {
+  let current: { idx: number; ords: number[] } | null = null;
   const rows = db
     .query<{ idx: number; ord: number }, [string]>(
       "select idx, ord from record_changes where stream_id = ? order by idx, ord",
     )
-    .all(stream);
+    .iterate(stream);
   for (const row of rows) {
-    const ords = out.get(row.idx);
-    if (ords === undefined) out.set(row.idx, [row.ord]);
-    else ords.push(row.ord);
+    if (current !== null && row.idx === current.idx) {
+      current.ords.push(row.ord);
+      continue;
+    }
+    if (current !== null) yield current;
+    current = { idx: row.idx, ords: [row.ord] };
   }
-  return out;
+  if (current !== null) yield current;
 }
 
-/** Audit one stream. The database is open on the caller's side. */
+/** Audit one stream. The database is open on the caller's side.
+ *
+ * `keep` bounds how many gap entries are retained: a stream as long as the
+ * whole log has one gap per entry, and the count is what the caller needs
+ * unless it asked for the entries themselves. */
 function auditStream(
   db: Database,
   stream: string,
   withFeed: boolean,
-): { stream: string; events: number; gaps: FeedGap[] } {
-  const ords = withFeed ? feedOrds(db, stream) : new Map<number, number[]>();
-  const rows = eventsIn(db, stream);
-  const gaps: FeedGap[] = [];
-  for (const row of rows) {
-    const gap = feedGap(
-      loggedFromRow(row),
-      stream as StreamDid,
-      ords.get(row.idx) ?? [],
-    );
-    if (gap !== null) gaps.push(gap);
+  keep: number,
+): { stream: string; events: number; gaps: number; kept: FeedGap[] } {
+  const feed = withFeed ? feedOrdsByIndex(db, stream) : null;
+  let ahead = feed === null ? null : feed.next();
+  const kept: FeedGap[] = [];
+  let gaps = 0;
+  let events = 0;
+  for (const row of iterateEvents(db, stream)) {
+    // Both cursors are in `idx` order: the feed is only ever asked about the
+    // entry the log is on, and a feed that stops short simply runs out.
+    while (ahead !== null && ahead.done !== true && ahead.value.idx < row.idx) {
+      ahead = feed!.next();
+    }
+    const ords =
+      ahead !== null && ahead.done !== true && ahead.value.idx === row.idx
+        ? ahead.value.ords
+        : [];
+    const gap = feedGap(loggedFromRow(row), stream as StreamDid, ords);
+    if (gap !== null) {
+      gaps++;
+      if (kept.length < keep) kept.push(gap);
+    }
+    events++;
   }
-  return { stream, events: rows.length, gaps };
+  return { stream, events, gaps, kept };
 }
 
 /**
@@ -191,8 +248,13 @@ function auditStream(
  */
 export async function verifyFeed(
   opts: AuditOptions,
+  io: VerifyIo = {},
 ): Promise<{ report: AuditReport; exitCode: 0 | 1 | 2 }> {
   const report: AuditReport = { events: opts.eventsPath, streams: [], gaps: [] };
+  const retain = io.retainGaps !== false;
+  // Retaining every gap is what `--json` promises; anything else keeps only
+  // the lines the report will show.
+  const keep = retain ? Number.POSITIVE_INFINITY : (io.gapLines ?? EMITTED_GAP_LINES);
 
   let db: Database | null = null;
   try {
@@ -203,13 +265,18 @@ export async function verifyFeed(
     }
     const withFeed = hasTable(db, "record_changes");
     for (const stream of streamsIn(db, opts.stream)) {
-      const audit = auditStream(db, stream, withFeed);
-      report.streams.push({
+      const audit = auditStream(db, stream, withFeed, keep);
+      const summary: StreamAudit = {
         stream: audit.stream,
         events: audit.events,
-        gaps: audit.gaps.length,
-      });
-      report.gaps.push(...audit.gaps);
+        gaps: audit.gaps,
+      };
+      report.streams.push(summary);
+      if (retain) report.gaps.push(...audit.kept);
+      io.emit?.(streamBlock(summary, audit.kept));
+      // The block is the only copy once it has been emitted and dropped, so a
+      // stream as long as the whole log costs one bounded block.
+      audit.kept.length = 0;
     }
   } catch (err) {
     report.error = err instanceof Error ? err.message : String(err);
@@ -224,8 +291,43 @@ export async function verifyFeed(
   }
 
   const exitCode: 0 | 1 | 2 =
-    report.error !== undefined ? 2 : report.gaps.length > 0 ? 1 : 0;
+    report.error !== undefined
+      ? 2
+      : report.streams.some((s) => s.gaps > 0)
+        ? 1
+        : 0;
   return { report, exitCode };
+}
+
+/** One stream's rendered block: its summary line, then each gap under it. */
+function streamBlock(stream: StreamAudit, gaps: readonly FeedGap[]): string {
+  const lines = [
+    `${stream.stream}: ${stream.events} events, ${stream.gaps} ` +
+      `${stream.gaps === 1 ? "gap" : "gaps"} — ` +
+      `${stream.gaps === 0 ? "complete" : "incomplete"}`,
+  ];
+  for (const gap of gaps) {
+    lines.push(`  idx ${gap.idx}  ${gap.eventId}  ${gap.type}  ${gap.reason}`);
+  }
+  if (gaps.length < stream.gaps) {
+    lines.push(
+      `  … ${stream.gaps - gaps.length} more (--json holds every gap)`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** The audit's total line — every stream walked, every gap found — and its
+ *  error when the check could not run. */
+export function formatAuditTotal(report: AuditReport): string {
+  const events = report.streams.reduce((n, s) => n + s.events, 0);
+  const gaps = report.streams.reduce((n, s) => n + s.gaps, 0);
+  const lines = [
+    `record_changes audit: ${report.streams.length} streams, ${events} events, ` +
+      `${gaps} ${gaps === 1 ? "gap" : "gaps"}`,
+  ];
+  if (report.error !== undefined) lines.push(`error: ${report.error}`);
+  return `${lines.join("\n")}\n`;
 }
 
 /**
@@ -233,24 +335,17 @@ export async function verifyFeed(
  * with each of its gaps indented under it.
  */
 export function formatAudit(report: AuditReport): string {
-  const events = report.streams.reduce((n, s) => n + s.events, 0);
-  const lines = [
-    `record_changes audit: ${report.streams.length} streams, ${events} events, ` +
-      `${report.gaps.length} ${report.gaps.length === 1 ? "gap" : "gaps"}`,
-  ];
-  if (report.error !== undefined) lines.push(`error: ${report.error}`);
-  for (const stream of report.streams) {
-    lines.push(
-      `${stream.stream}: ${stream.events} events, ${stream.gaps} ` +
-        `${stream.gaps === 1 ? "gap" : "gaps"} — ` +
-        `${stream.gaps === 0 ? "complete" : "incomplete"}`,
-    );
-    for (const gap of report.gaps) {
-      if (gap.stream !== stream.stream) continue;
-      lines.push(`  idx ${gap.idx}  ${gap.eventId}  ${gap.type}  ${gap.reason}`);
-    }
-  }
-  return `${lines.join("\n")}\n`;
+  return (
+    formatAuditTotal(report) +
+    report.streams
+      .map((stream) =>
+        streamBlock(
+          stream,
+          report.gaps.filter((gap) => gap.stream === stream.stream),
+        ),
+      )
+      .join("")
+  );
 }
 
 // ── backfill ─────────────────────────────────────────────────────────────
@@ -273,6 +368,7 @@ export interface BackfillReport {
 /** Write the feed for every selected stream, in the batches the write path uses. */
 export async function runBackfill(
   opts: BackfillOptions,
+  emit?: (text: string) => void,
 ): Promise<{ report: BackfillReport; exitCode: 0 | 2 }> {
   const report: BackfillReport = {
     streams: [],
@@ -290,7 +386,7 @@ export async function runBackfill(
 
     const sql = toAsyncDb(db);
     for (const stream of streamsIn(db, opts.stream)) {
-      const rows = eventsIn(db, stream);
+      let events = 0;
       let changes = 0;
       const batch: LoggedEvent[] = [];
       const flush = async (): Promise<void> => {
@@ -303,8 +399,9 @@ export async function runBackfill(
         batch.length = 0;
       };
 
-      for (const row of rows) {
+      for (const row of iterateEvents(db, stream)) {
         batch.push(loggedFromRow(row));
+        events++;
         // The feed is written in the same batch sizes the write path uses, so a
         // crash mid-script leaves whole batches behind and a re-run completes
         // them.
@@ -312,8 +409,12 @@ export async function runBackfill(
       }
       await flush();
 
-      report.streams.push({ stream, events: rows.length, changes });
+      const summary = { stream, events, changes };
+      report.streams.push(summary);
       report.changes += changes;
+      // Emitted per stream so a run over thousands of streams reports as it
+      // goes, and a run cut short leaves its finished streams on record.
+      emit?.(`${streamLine(summary, opts.dryRun)}\n`);
     }
   } catch (err) {
     report.error = err instanceof Error ? err.message : String(err);
@@ -330,18 +431,33 @@ export async function runBackfill(
   return { report, exitCode: report.error === undefined ? 0 : 2 };
 }
 
-/** The backfill's summary: one line per stream, then the total. */
-export function formatBackfill(report: BackfillReport): string {
-  const lines = report.streams.map(
-    (s) =>
-      `${s.stream}: ${s.events} events, ${s.changes} changes` +
-      `${report.dryRun ? " (dry run)" : ""}`,
+/** One stream's backfill line. */
+function streamLine(
+  stream: { stream: string; events: number; changes: number },
+  dryRun: boolean,
+): string {
+  return (
+    `${stream.stream}: ${stream.events} events, ${stream.changes} changes` +
+    `${dryRun ? " (dry run)" : ""}`
   );
+}
+
+/** The backfill's total line, and its error when the run could not finish. */
+export function formatBackfillTotal(report: BackfillReport): string {
+  const lines: string[] = [];
   if (report.error !== undefined) lines.push(`error: ${report.error}`);
   lines.push(
     `done: ${report.changes} changes across ${report.streams.length} streams`,
   );
   return `${lines.join("\n")}\n`;
+}
+
+/** The backfill's summary: one line per stream, then the total. */
+export function formatBackfill(report: BackfillReport): string {
+  return (
+    report.streams.map((s) => `${streamLine(s, report.dryRun)}\n`).join("") +
+    formatBackfillTotal(report)
+  );
 }
 
 // ── arguments ────────────────────────────────────────────────────────────
@@ -422,23 +538,31 @@ if (import.meta.main) {
     console.error(`${parsed.error}\n${USAGE}`);
     process.exitCode = 2;
   } else if (parsed.value.verify) {
-    const { report, exitCode } = await verifyFeed({
-      eventsPath: parsed.value.eventsPath,
-      stream: parsed.value.stream,
-    });
+    const { report, exitCode } = await verifyFeed(
+      {
+        eventsPath: parsed.value.eventsPath,
+        stream: parsed.value.stream,
+      },
+      parsed.value.json
+        ? {}
+        : { emit: (text) => process.stdout.write(text), retainGaps: false },
+    );
     process.stdout.write(
       parsed.value.json
         ? `${JSON.stringify(report, null, 2)}\n`
-        : formatAudit(report),
+        : formatAuditTotal(report),
     );
     process.exitCode = exitCode;
   } else {
-    const { report, exitCode } = await runBackfill({
-      eventsPath: parsed.value.eventsPath,
-      stream: parsed.value.stream,
-      dryRun: parsed.value.dryRun,
-    });
-    process.stdout.write(formatBackfill(report));
+    const { report, exitCode } = await runBackfill(
+      {
+        eventsPath: parsed.value.eventsPath,
+        stream: parsed.value.stream,
+        dryRun: parsed.value.dryRun,
+      },
+      (text) => process.stdout.write(text),
+    );
+    process.stdout.write(formatBackfillTotal(report));
     process.exitCode = exitCode;
   }
 }

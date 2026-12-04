@@ -31,7 +31,9 @@ import type { LoggedEvent } from "../../src/materialization/types.ts";
 import { feedRows, writeRecordChanges } from "../../src/streams/recordChanges.ts";
 import {
   formatAudit,
+  formatAuditTotal,
   parseArgs,
+  runBackfill,
   verifyFeed,
   type AuditReport,
 } from "../backfill-record-changes.ts";
@@ -336,5 +338,121 @@ describe("arguments", () => {
     expect(report.streams.map((s) => s.stream)).toEqual([
       "did:web:nobody.example",
     ]);
+  }, 30_000);
+});
+
+describe("a report that is emitted as it runs", () => {
+  test("hands each stream's block to the caller and keeps no gaps when asked", async () => {
+    await buildEvents(entries);
+    const target = entries.find(
+      (entry) => entry.event.$type === "space.roomy.message.createMessage.v0",
+    )!;
+    mutate("delete from record_changes where stream_id = ? and idx = ?", [
+      STREAM,
+      target.idx,
+    ]);
+
+    const emitted: string[] = [];
+    const { report, exitCode } = await verifyFeed(
+      { eventsPath },
+      { emit: (text) => emitted.push(text), retainGaps: false },
+    );
+
+    expect(exitCode).toBe(1);
+    // The count survives even though the entries themselves were dropped.
+    expect(report.streams).toEqual([
+      { stream: STREAM, events: entries.length, gaps: 1 },
+    ]);
+    expect(report.gaps).toEqual([]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toContain("1 gap — incomplete");
+    expect(emitted[0]).toContain(`idx ${target.idx}  ${target.event.id}`);
+  }, 30_000);
+
+  test("the stream blocks and the total line cover every gap, in order", async () => {
+    await buildEvents(entries);
+    const target = entries.find(
+      (entry) => entry.event.$type === "space.roomy.message.createMessage.v0",
+    )!;
+    mutate("delete from record_changes where stream_id = ? and idx = ?", [
+      STREAM,
+      target.idx,
+    ]);
+
+    const emitted: string[] = [];
+    const { report } = await verifyFeed(
+      { eventsPath },
+      { emit: (text) => emitted.push(text), retainGaps: false },
+    );
+
+    const text = `${emitted.join("")}${formatAuditTotal(report)}`;
+    expect(text).toContain(`idx ${target.idx}  ${target.event.id}`);
+    expect(text.trimEnd().split("\n").at(-1)).toBe(
+      `record_changes audit: 1 streams, ${entries.length} events, 1 gap`,
+    );
+  }, 30_000);
+
+  test("a stream with more gaps than the block carries is counted in full", async () => {
+    // No feed at all: every entry of the log is a gap.
+    await buildEvents(entries, { feed: false });
+
+    const emitted: string[] = [];
+    const { report, exitCode } = await verifyFeed(
+      { eventsPath },
+      { emit: (text) => emitted.push(text), retainGaps: false, gapLines: 1 },
+    );
+
+    expect(exitCode).toBe(1);
+    expect(report.streams).toEqual([
+      { stream: STREAM, events: entries.length, gaps: entries.length },
+    ]);
+    expect(emitted[0]).toContain(`${entries.length} gaps — incomplete`);
+    expect(emitted[0]).toContain(
+      `… ${entries.length - 1} more (--json holds every gap)`,
+    );
+  }, 30_000);
+});
+
+describe("the write mode", () => {
+  test("writes the feed for a log and reports each stream as it finishes", async () => {
+    await buildEvents(entries, { feed: false });
+    const changes = entries.reduce(
+      (n, entry) => n + feedRows(entry, STREAM as StreamDid).length,
+      0,
+    );
+
+    const emitted: string[] = [];
+    const { report, exitCode } = await runBackfill(
+      { eventsPath, dryRun: false },
+      (text) => emitted.push(text),
+    );
+
+    expect(exitCode).toBe(0);
+    expect(report.streams).toEqual([
+      { stream: STREAM, events: entries.length, changes },
+    ]);
+    expect(report.changes).toBe(changes);
+    expect(emitted).toEqual([
+      `${STREAM}: ${entries.length} events, ${changes} changes\n`,
+    ]);
+
+    // The feed the run wrote is the one the audit expects to find.
+    const after = await verify();
+    expect(after.exitCode).toBe(0);
+    expect(after.report.gaps).toEqual([]);
+  }, 30_000);
+
+  test("a second run over the same log leaves the same rows", async () => {
+    await buildEvents(entries, { feed: false });
+    const first = await runBackfill({ eventsPath, dryRun: false });
+    const second = await runBackfill({ eventsPath, dryRun: false });
+
+    expect(second.report.changes).toBe(first.report.changes);
+    const db = new Database(eventsPath, { readonly: true });
+    const rows = db
+      .query<{ n: number }, []>("select count(*) as n from record_changes")
+      .get()!.n;
+    db.close();
+    expect(rows).toBe(first.report.changes);
   }, 30_000);
 });
