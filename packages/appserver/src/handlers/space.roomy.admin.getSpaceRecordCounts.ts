@@ -56,7 +56,7 @@ export const adminGetSpaceRecordCountsHandler: QueryHandler<
   return {
     space,
     snapshot: set.snapshot,
-    total: set.records.length,
+    total: set.total,
     byKind: set.byKind,
     byRepo: set.byRepo,
     unexpressible: set.unexpressible,

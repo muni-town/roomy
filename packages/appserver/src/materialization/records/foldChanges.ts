@@ -171,7 +171,25 @@ function bodyOf(row: RecordChangeRow): Readonly<Record<string, unknown>> {
 }
 
 /**
- * Fold a stream's changes into the records they currently describe.
+ * Applies a stream's changes one row at a time.
+ *
+ * The log of a busy space does not fit in memory, so its bytes are never all
+ * resident: a caller reads a batch of rows, applies them, and drops them. The
+ * folder keeps only what the fold is about — the current body of every live
+ * record — plus the retained body bytes so a cache can decide whether the
+ * result is worth keeping.
+ */
+export interface RecordFolder {
+  /** Apply the next change, in the log's own `(idx, ord)` order. */
+  apply(row: RecordChangeRow): void;
+  /** The folded records, ordered by repo, then collection, then rkey. */
+  finish(): FoldedRecord[];
+  /** Body bytes the folded records retain, the fold's memory floor. */
+  retainedBodyBytes(): number;
+}
+
+/**
+ * A folder over an empty record set.
  *
  * Rows are applied in the order given — the caller reads them in `(idx, ord)`
  * order, which is the log's own — so a key touched twice ends at the last
@@ -181,12 +199,14 @@ function bodyOf(row: RecordChangeRow): Readonly<Record<string, unknown>> {
  * Scope is the caller's (plan §3 D2): the feed is partitioned by `stream_id`, so
  * whatever rows are handed over are the whole of the fold's world.
  */
-export function foldChanges(
-  rows: Iterable<RecordChangeRow>,
-): FoldedRecord[] {
+export function createRecordFolder(): RecordFolder {
   const records = new Map<string, FoldedRecord>();
+  // Body size per folded record, kept off the record itself so the fold's
+  // output stays exactly the fields its consumers read.
+  const sizes = new WeakMap<FoldedRecord, number>();
+  let retained = 0;
 
-  for (const row of rows) {
+  function apply(row: RecordChangeRow): void {
     // Repo resolution: an update or delete lands on the record it touches when
     // the row's actor owns that record, and at the row's own repo otherwise.
     // A create states its repo, so there is nothing to resolve. NUL cannot occur
@@ -203,8 +223,11 @@ export function foldChanges(
 
     if (row.op === "delete") {
       // A delete removes; it never creates, even when nothing is there.
-      records.delete(key);
-      continue;
+      if (current !== undefined) {
+        records.delete(key);
+        retained -= sizes.get(current) ?? 0;
+      }
+      return;
     }
 
     const body = bodyOf(row);
@@ -227,7 +250,13 @@ export function foldChanges(
       record = applyEntryPatch(base, body, entryRule);
     }
 
-    records.set(key, {
+    // The stored body's length stands for the record's size: a patch is the
+    // part it replaces, and a merged record is within one body's size of it.
+    const bodyBytes = row.body?.length ?? 0;
+    if (current !== undefined) retained -= sizes.get(current) ?? 0;
+    retained += bodyBytes;
+
+    const folded: FoldedRecord = {
       repo,
       ...(storedRepo === undefined ? {} : { storedRepo }),
       collection: row.collection,
@@ -235,13 +264,38 @@ export function foldChanges(
       record,
       orderStamp: row.orderStamp,
       ops: (current?.ops ?? 0) + 1,
-    });
+    };
+    sizes.set(folded, bodyBytes);
+    records.set(key, folded);
   }
 
-  return [...records.values()].sort(
-    (a, b) =>
-      (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0) ||
-      (a.collection < b.collection ? -1 : a.collection > b.collection ? 1 : 0) ||
-      (a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0),
-  );
+  return {
+    apply,
+    finish: () =>
+      [...records.values()].sort(
+        (a, b) =>
+          (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0) ||
+          (a.collection < b.collection
+            ? -1
+            : a.collection > b.collection
+              ? 1
+              : 0) ||
+          (a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0),
+      ),
+    retainedBodyBytes: () => retained,
+  };
+}
+
+/**
+ * Fold a stream's changes into the records they currently describe.
+ *
+ * A whole log already in hand; {@link createRecordFolder} is the streaming
+ * form for one that is not.
+ */
+export function foldChanges(
+  rows: Iterable<RecordChangeRow>,
+): FoldedRecord[] {
+  const folder = createRecordFolder();
+  for (const row of rows) folder.apply(row);
+  return folder.finish();
 }

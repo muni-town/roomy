@@ -129,24 +129,45 @@ function expressible(
  * log says.
  */
 function profileRecord(folded: FoldedRecord): RecordJson {
-  const unplaceable = Object.entries(folded.record)
-    .filter(
-      ([field, value]) =>
-        PROFILE_FIELDS[field] === undefined && value !== undefined && value !== null,
-    )
-    .map(([field]) => field);
-  if (unplaceable.length > 0) {
-    return {
-      ok: false,
-      reason: `the profile record has no field for ${unplaceable.sort().join(" or ")}`,
-    };
-  }
+  const reason = profileRefusal(folded);
+  if (reason !== undefined) return { ok: false, reason };
 
   const body: Record<string, unknown> = {};
   for (const [field, target] of Object.entries(PROFILE_FIELDS)) {
     body[target] = folded.record[field];
   }
   return expressible(folded, body);
+}
+
+/**
+ * Why a folded record cannot be stated as its lexicon record, or `undefined`
+ * when it can.
+ *
+ * The tally of records a migration would lose needs this answer without the
+ * record, so it is a separate read of the same rules `toRecordJson` applies —
+ * counting a large space must not build a JSON copy of every record it counts.
+ */
+export function refusalOf(folded: FoldedRecord): string | undefined {
+  const kind = KIND_BY_COLLECTION[folded.collection];
+  if (kind === undefined) {
+    throw new Error(
+      `record ${folded.collection}/${folded.rkey} names no record kind`,
+    );
+  }
+  if (kind !== "profile") return undefined;
+  return profileRefusal(folded);
+}
+
+/** The profile fields the record has no place for, as a reason, if any. */
+function profileRefusal(folded: FoldedRecord): string | undefined {
+  const unplaceable = Object.entries(folded.record)
+    .filter(
+      ([field, value]) =>
+        PROFILE_FIELDS[field] === undefined && value !== undefined && value !== null,
+    )
+    .map(([field]) => field);
+  if (unplaceable.length === 0) return undefined;
+  return `the profile record has no field for ${unplaceable.sort().join(" or ")}`;
 }
 
 /** The instant the ordering stamp names, as a record's `createdAt`. */

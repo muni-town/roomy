@@ -20,6 +20,7 @@ import { describe, expect, test } from "bun:test";
 import { newUlid } from "@roomy-space/sdk";
 
 import { _setAdminDids } from "../admin.ts";
+import type { DbLike } from "../db/types.ts";
 import {
   seedJoinedSpace,
   seedRoom,
@@ -498,5 +499,165 @@ describe("federation grants are ordinary records", () => {
         granteeKind: "members",
       },
     ]);
+  });
+});
+
+/**
+ * A feed larger than one read batch, written straight into the events DB.
+ *
+ * The loader walks a partition in `(idx, ord)` batches, so the risk this
+ * guards is a boundary bug — a row skipped or applied twice where one batch
+ * ends and the next begins — and a fold whose later changes land in a batch
+ * after their creates. The write path's own coverage is above; what these rows
+ * need to be is many.
+ */
+const BATCH_SPACE = "did:web:space-records-batches.example";
+/** Creates, past the loader's 2,000-row read batch. */
+const BATCH_CREATES = 4_500;
+const BATCH_ROOM = newUlid();
+
+/** One `record_changes` insert, in the feed's own column order. */
+function batchRow(
+  idx: number,
+  rkey: string,
+  op: "create" | "update" | "delete",
+  body: unknown,
+  repo: string = USER,
+): {
+  type: "run";
+  sql: string;
+  params: unknown[];
+} {
+  return {
+    type: "run",
+    sql: `insert into record_changes (
+            stream_id, idx, ord, kind, repo, collection, rkey, op,
+            order_stamp, actor, event_id, body
+          ) values (?, ?, 0, 'message', ?, 'space.roomy.room.message', ?, ?, ?, ?, ?, ?)`,
+    params: [
+      BATCH_SPACE,
+      idx,
+      repo,
+      rkey,
+      op,
+      String(idx).padStart(26, "0"),
+      USER,
+      `event-${idx}`,
+      op === "delete" ? null : JSON.stringify(body),
+    ],
+  };
+}
+
+function batchMessage(text: string): Record<string, unknown> {
+  return {
+    room: BATCH_ROOM,
+    author: USER,
+    content: content(text),
+    extensions: null,
+  };
+}
+
+async function seedLargeFeed(ctx: E2eContext): Promise<void> {
+  const steps = [];
+  for (let i = 0; i < BATCH_CREATES; i++) {
+    steps.push(
+      batchRow(
+        i,
+        `m${String(i).padStart(5, "0")}`,
+        "create",
+        batchMessage(`message ${i}`),
+      ),
+    );
+  }
+  // An edit and a delete past every create: their batches see keys created in
+  // earlier batches, and both rows name the space as their repo — repo
+  // resolution is what puts them back on the author's record.
+  steps.push(
+    batchRow(BATCH_CREATES, "m00000", "update", {
+      content: content("edited after every batch"),
+    }, BATCH_SPACE),
+    batchRow(BATCH_CREATES + 1, "m00001", "delete", null, BATCH_SPACE),
+  );
+  const events = ctx.db as unknown as DbLike;
+  await events.transaction(steps);
+  await ctx.db.run(
+    "insert into stream_state (stream_id, latest_event) values (?, ?)",
+    [BATCH_SPACE, BATCH_CREATES + 1],
+  );
+}
+
+/** One page of an arbitrary space's records, as the admin. */
+async function getRecordsFor(
+  space: string,
+  ctx: E2eContext,
+  query: Record<string, string | number> = {},
+): Promise<RecordsPage> {
+  const params = new URLSearchParams({
+    space,
+    ...Object.fromEntries(
+      Object.entries(query).map(([key, value]) => [key, String(value)]),
+    ),
+  });
+  const res = await ctx.authedFetch(ADMIN)(
+    `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecords?${params}`,
+  );
+  expect(res.status).toBe(200);
+  return (await res.json()) as RecordsPage;
+}
+
+describe("the fold reads a large partition in batches", () => {
+  test("counts every record once, across batch boundaries", async () => {
+    const ctx = await startAppserver();
+    await seedLargeFeed(ctx);
+
+    const res = await ctx.authedFetch(ADMIN)(
+      `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecordCounts?space=${encodeURIComponent(BATCH_SPACE)}`,
+    );
+    expect(res.status).toBe(200);
+    const counts = await res.json();
+
+    // Every create survived except the deleted one; the edit rewrote a create
+    // rather than adding a record.
+    expect(counts.total).toBe(BATCH_CREATES - 1);
+    expect(counts.byKind).toEqual([
+      {
+        kind: "message",
+        collection: "space.roomy.room.message",
+        count: BATCH_CREATES - 1,
+      },
+    ]);
+    expect(counts.byRepo).toEqual([{ repo: USER, count: BATCH_CREATES - 1 }]);
+    expect(counts.unexpressible).toEqual({ total: 0, entries: [] });
+    expect(counts.snapshot).toBe(BATCH_CREATES + 1);
+  });
+
+  test("pages the whole set without a duplicate or a skip", async () => {
+    const ctx = await startAppserver();
+    await seedLargeFeed(ctx);
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const query: Record<string, string | number> = { limit: 1000 };
+      if (cursor !== undefined) query["cursor"] = cursor;
+      const page = await getRecordsFor(BATCH_SPACE, ctx, query);
+      seen.push(...page.records.map((record) => record.rkey));
+      cursor = page.cursor;
+      if (cursor === undefined) break;
+    }
+
+    expect(seen).toHaveLength(BATCH_CREATES - 1);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).toEqual([...seen].sort());
+    expect(seen).not.toContain("m00001");
+
+    // The edit crossed the batch boundary and landed on its record.
+    const first = await getRecordsFor(BATCH_SPACE, ctx, {
+      repo: USER,
+      limit: 1,
+    });
+    expect(first.records[0]!.rkey).toBe("m00000");
+    expect(first.records[0]!.op).toBe("update");
+    expect(messageText(first.records[0]!)).toBe("edited after every batch");
   });
 });
