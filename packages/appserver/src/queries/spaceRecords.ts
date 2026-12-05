@@ -6,33 +6,40 @@
  * both need the same thing: every record the space's `record_changes`
  * partition currently describes, in lexicon shape.
  *
- * The fold reads its input in `(idx, ord)` batches, applying each batch to an
- * incremental folder and dropping it. A busy space's partition is larger than
- * the process can hold — Meri's Forest is well past that point — and only the
- * records the fold currently describes need to be resident, never the log that
- * produced them. What survives a batch is the folder: one body per live
- * `(repo, collection, rkey)`.
+ * A busy space's current records do not fit in memory — Meri's Forest folds to
+ * a quarter of a million records whose JSON is around two thirds of a gigabyte
+ * — so the fold keeps identities, not bodies. It reads the partition in
+ * `(idx, ord)` batches and tracks, per live `(repo, collection, rkey)`: how many
+ * changes produced it, and the log position of the last one. `body` is read
+ * from the database only for the one kind whose expressibility depends on it
+ * (`profile`), which is a rounding error of the feed.
  *
- * The result is kept in an in-process cache keyed by `(space, latest_event)`,
- * so paging a space costs one scan rather than one per page. The cache holds
- * one snapshot per space — a busy space re-folds after every write, and keeping
- * eight whole-space snapshots of it is eight times the memory for no gain — and
- * its resident bytes are budgeted by {@link MAX_CACHED_FOLD_BYTES}, evicting
- * least-recently-used folds rather than growing without bound. Evicting costs a
- * re-fold, which is correct because the snapshot bounds the input: a cursor
- * carries the snapshot it was minted under, and replaying it folds the same
- * rows even after an append has moved `latest_event` on.
+ * A page then materialises the bodies it needs. A record written by a single
+ * change — 99.7% of Meri's Forest, and what creates are — is read back by its
+ * primary key `(idx, ord)`. A record rewritten since is replayed from the
+ * changes that name its `(collection, rkey)`, which is as narrow as the feed
+ * allows. Only the page's records are ever turned into lexicon shape.
+ *
+ * The identity set is kept in an in-process cache keyed by
+ * `(space, latest_event)`, so paging a space costs one scan rather than one per
+ * page. The cache holds one snapshot per space — a busy space re-folds after
+ * every write, and keeping eight whole-space snapshots of it is eight times the
+ * memory for no gain — under a resident budget of
+ * {@link MAX_CACHED_FOLD_BYTES}. Evicting costs a re-fold, which is correct
+ * because the snapshot bounds the input: a cursor carries the snapshot it was
+ * minted under, and replaying it folds the same rows even after an append has
+ * moved `latest_event` on.
  *
  * Nothing here opens a per-space DB. The feed is partitioned by `stream_id` in
- * the event-log DB, so the events worker answers both the fold's input and the
- * snapshot lookup.
+ * the event-log DB, so the events worker answers the fold's input, the
+ * snapshot lookup, and the page's body reads.
  */
 
 import { openEventsDb } from "../db/db.ts";
 import {
+  changeBody,
   createRecordFolder,
   type FoldedRecord,
-  type RecordFolder,
 } from "../materialization/records/foldChanges.ts";
 import {
   KIND_BY_COLLECTION,
@@ -60,6 +67,29 @@ export interface SpaceRecord {
    * more than one means it has been rewritten.
    */
   readonly op: "create" | "update";
+}
+
+/**
+ * A record's identity in the fold, without its body.
+ *
+ * `idx`/`ord` is the log position of the change that last wrote it. When that
+ * change is a `create` and `ops` is 1, the row's body *is* the record; anything
+ * else has to be folded from the changes that name the record, because a lone
+ * patch is not the record it patches. Those positions are remembered only once
+ * a record is rewritten — `positions` — which is why a page can read a
+ * rewritten record back without scanning the partition.
+ */
+export interface RecordRef {
+  readonly repo: string;
+  readonly collection: string;
+  readonly rkey: string;
+  readonly ops: number;
+  /** The op of the change at `idx`/`ord`. */
+  readonly lastOp: "create" | "update";
+  readonly idx: number;
+  readonly ord: number;
+  /** Every change to the record's key, in log order; present once `ops` > 1. */
+  readonly positions?: ReadonlyArray<readonly [number, number]>;
 }
 
 /** How many folded records one kind holds. */
@@ -96,7 +126,7 @@ export interface SpaceRecordSet {
   /** The `latest_event` the fold is pinned to. */
   readonly snapshot: number;
   /** Expressible records, ordered by repo, collection, then rkey. */
-  readonly records: readonly FoldedRecord[];
+  readonly refs: readonly RecordRef[];
   /** Expressible records: the sum of `byKind` and of `byRepo`. */
   readonly total: number;
   readonly byKind: readonly KindCount[];
@@ -118,19 +148,20 @@ export interface RecordCursor {
 /** Rows read from the feed per round trip to the events worker. */
 const BATCH_ROWS = 2_000;
 
+/** Records read back per primary-key lookup when materialising a page. */
+const LOOKUP_ROWS = 400;
+
 /** Whole-space snapshots kept: one each. */
 const MAX_FOLDS = 8;
 
 /**
- * Heap a fold's retained records may cost and still be cached, estimated.
+ * Heap an identity set may cost and still be cached, estimated.
  *
- * A folded body is held as its JSON string, the object it parses to, and the
- * map entry that keys it — about {@link BODY_FOOTPRINT} times the body's own
- * bytes. The budget is the sum over cached folds, and above it paging re-folds
- * rather than pinning the snapshot; the fold itself is still served.
- *
- * `APPSERVER_RECORD_FOLD_CACHE_BYTES` overrides it for a host with room to
- * spare, which is the only way to page an enormous space from one fold.
+ * A ref holds three short strings and three numbers behind a map entry — about
+ * {@link REF_BYTES} resident bytes. The budget is the sum over cached folds, and
+ * above it paging re-folds rather than pinning the snapshot; the fold itself is
+ * still served. `APPSERVER_RECORD_FOLD_CACHE_BYTES` overrides it for a host with
+ * room to spare, which is the only way to page an enormous space from one fold.
  */
 const MAX_CACHED_FOLD_BYTES = (() => {
   const raw = process.env.APPSERVER_RECORD_FOLD_CACHE_BYTES;
@@ -139,8 +170,11 @@ const MAX_CACHED_FOLD_BYTES = (() => {
   return Number.isFinite(n) && n >= 0 ? n : 128 * 1024 * 1024;
 })();
 
-/** Resident bytes per retained body byte, measured over a folded space. */
-const BODY_FOOTPRINT = 3;
+/** Resident bytes per cached ref, measured over a folded space. */
+const REF_BYTES = 320;
+
+/** The one collection whose record shape is decided by its body. */
+const PROFILE_COLLECTION = RECORD_KINDS.profile.collection;
 
 /** A cached fold and what it costs. */
 interface FoldEntry {
@@ -197,18 +231,41 @@ interface RawRow {
   readonly body: string | null;
 }
 
+/** The columns every read of the feed selects. */
+const ROW_COLUMNS = `idx, ord, kind, repo, collection, rkey, op, order_stamp,
+                    actor, event_id, body`;
+
+/** A selected row as the fold reads it. */
+function toChangeRow(space: string, row: RawRow): RecordChangeRow {
+  return {
+    streamId: space,
+    idx: row.idx,
+    ord: row.ord,
+    kind: row.kind,
+    repo: row.repo,
+    collection: row.collection,
+    rkey: row.rkey,
+    op: row.op,
+    orderStamp: row.order_stamp,
+    actor: row.actor,
+    eventId: row.event_id,
+    body: row.body,
+  };
+}
+
 /**
  * Every change in the space's partition up to `snapshot`, in the log's order,
  * one bounded batch at a time.
  *
  * The batch is walked by the primary key's own `(idx, ord)`, so SQLite seeks
  * straight into the partition and each round trip returns only its own rows.
- * That is what keeps a large space's log from ever being resident whole.
+ * `body` is read only for the collection whose body the fold has to see, so the
+ * bytes of a message never cross the worker to be folded away.
  */
 async function* changeBatches(
   space: string,
   snapshot: number,
-): AsyncGenerator<RecordChangeRow[]> {
+): AsyncGenerator<Array<RecordChangeRow>> {
   let afterIdx = -1;
   let afterOrd = -1;
   const db = openEventsDb();
@@ -217,7 +274,8 @@ async function* changeBatches(
     const rows = await db
       .query(
         `select idx, ord, kind, repo, collection, rkey, op, order_stamp, actor,
-                event_id, body
+                event_id,
+                case when collection = ? then body else null end as body
            from record_changes
           where stream_id = ?
             and idx <= ?
@@ -226,6 +284,7 @@ async function* changeBatches(
           limit ?`,
       )
       .all<RawRow>(
+        PROFILE_COLLECTION,
         space,
         snapshot,
         afterIdx,
@@ -239,23 +298,81 @@ async function* changeBatches(
     afterIdx = last.idx;
     afterOrd = last.ord;
 
-    yield rows.map((row) => ({
-      streamId: space,
-      idx: row.idx,
-      ord: row.ord,
-      kind: row.kind,
-      repo: row.repo,
-      collection: row.collection,
-      rkey: row.rkey,
-      op: row.op,
-      orderStamp: row.order_stamp,
-      actor: row.actor,
-      eventId: row.event_id,
-      body: row.body,
-    }));
+    yield rows.map((row) => toChangeRow(space, row));
 
     if (rows.length < BATCH_ROWS) return;
   }
+}
+
+/** A record the fold currently describes, and the body `profile` needs. */
+interface LiveKey extends RecordRef {
+  /** Present only for {@link PROFILE_COLLECTION}: its shape is read from here. */
+  readonly body?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Identities and tallies of a space's current records.
+ *
+ * The rules are `foldChanges`' own — an update is an upsert, a delete removes,
+ * an edit lands where the actor's repo holds the record — restated without the
+ * bodies. A record's body is only read when its expressibility depends on it.
+ */
+function createKeyFolder(): {
+  apply(row: RecordChangeRow): void;
+  finish(): LiveKey[];
+} {
+  const keys = new Map<string, LiveKey>();
+
+  return {
+    apply(row) {
+      const actorHolds =
+        row.op !== "create" &&
+        keys.has(`${row.actor}\u0000${row.collection}\u0000${row.rkey}`);
+      const repo = actorHolds ? row.actor : row.repo;
+      const key = `${repo}\u0000${row.collection}\u0000${row.rkey}`;
+
+      if (row.op === "delete") {
+        keys.delete(key);
+        return;
+      }
+
+      const current = keys.get(key);
+      let body: Readonly<Record<string, unknown>> | undefined;
+      if (row.collection === PROFILE_COLLECTION) {
+        const parsed = changeBody(row);
+        body =
+          row.op === "update" && current?.body !== undefined
+            ? { ...current.body, ...parsed }
+            : parsed;
+      }
+
+      // A rewritten record keeps the positions of every change that wrote it,
+      // so a page can read it back by primary key instead of rescanning the
+      // partition for its collection and rkey.
+      const positions =
+        current?.positions !== undefined
+          ? [...current.positions, [row.idx, row.ord] as const]
+          : current !== undefined
+            ? [
+                [current.idx, current.ord] as const,
+                [row.idx, row.ord] as const,
+              ]
+            : undefined;
+
+      keys.set(key, {
+        repo,
+        collection: row.collection,
+        rkey: row.rkey,
+        ops: (current?.ops ?? 0) + 1,
+        lastOp: row.op,
+        idx: row.idx,
+        ord: row.ord,
+        ...(positions === undefined ? {} : { positions }),
+        ...(body === undefined ? {} : { body }),
+      });
+    },
+    finish: () => [...keys.values()],
+  };
 }
 
 /** Count entries of a map into a list, largest first, ties by key. */
@@ -269,38 +386,68 @@ function tally<K extends string>(
     );
 }
 
+/** Order records by repo, then collection, then rkey. */
+function byRecordOrder(
+  a: Pick<RecordRef, "repo" | "collection" | "rkey">,
+  b: Pick<RecordRef, "repo" | "collection" | "rkey">,
+): number {
+  return (
+    (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0) ||
+    (a.collection < b.collection ? -1 : a.collection > b.collection ? 1 : 0) ||
+    (a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0)
+  );
+}
+
 /** Fold the space's changes, then tally what they describe. */
 function summarize(
   space: string,
   snapshot: number,
-  folder: RecordFolder,
+  keys: readonly LiveKey[],
 ): SpaceRecordSet {
-  const records: FoldedRecord[] = [];
+  const refs: RecordRef[] = [];
   const byKind = new Map<RecordKind, number>();
   const byRepo = new Map<string, number>();
   const unexpressible = new Map<string, number>();
 
-  for (const folded of folder.finish()) {
-    // The refusal is read without building the record: counting a large space
-    // must not allocate a JSON copy of every record it counts.
-    const reason = refusalOf(folded);
+  for (const key of keys) {
+    const kind = KIND_BY_COLLECTION[key.collection];
+    if (kind === undefined) {
+      throw new Error(
+        `record ${key.collection}/${key.rkey} names no record kind`,
+      );
+    }
+
+    const reason =
+      key.body === undefined
+        ? undefined
+        : refusalOf(key.collection, key.rkey, key.body);
     if (reason !== undefined) {
-      const key = `${folded.collection}\u0000${reason}`;
-      unexpressible.set(key, (unexpressible.get(key) ?? 0) + 1);
+      const at = `${key.collection}\u0000${reason}`;
+      unexpressible.set(at, (unexpressible.get(at) ?? 0) + 1);
       continue;
     }
 
-    const kind = KIND_BY_COLLECTION[folded.collection]!;
-    records.push(folded);
+    refs.push({
+      repo: key.repo,
+      collection: key.collection,
+      rkey: key.rkey,
+      ops: key.ops,
+      lastOp: key.lastOp,
+      idx: key.idx,
+      ord: key.ord,
+      ...(key.positions === undefined ? {} : { positions: key.positions }),
+    });
     byKind.set(kind, (byKind.get(kind) ?? 0) + 1);
-    byRepo.set(folded.repo, (byRepo.get(folded.repo) ?? 0) + 1);
+    byRepo.set(key.repo, (byRepo.get(key.repo) ?? 0) + 1);
   }
+
+  refs.sort(byRecordOrder);
 
   return {
     space,
     snapshot,
-    records,
-    total: records.length,
+    refs,
+    total: refs.length,
     byKind: tally(byKind).map(({ key, count }) => ({
       kind: key,
       collection: RECORD_KINDS[key].collection,
@@ -343,12 +490,12 @@ export function loadSpaceRecordSet(
     // space, so it folds without touching the cache.
     const replaces = cached === undefined || at >= cached.snapshot;
 
-    const folder = createRecordFolder();
+    const folder = createKeyFolder();
     const pending = (async () => {
       for await (const rows of changeBatches(space, at)) {
         for (const row of rows) folder.apply(row);
       }
-      return summarize(space, at, folder);
+      return summarize(space, at, folder.finish());
     })();
 
     if (replaces) {
@@ -365,7 +512,7 @@ export function loadSpaceRecordSet(
       if (replaces) {
         const entry = folds.get(space);
         if (entry?.pending === pending) {
-          const bytes = folder.retainedBodyBytes() * BODY_FOOTPRINT;
+          const bytes = set.refs.length * REF_BYTES;
           if (bytes > MAX_CACHED_FOLD_BYTES) folds.delete(space);
           else {
             entry.bytes = bytes;
@@ -385,7 +532,7 @@ export function loadSpaceRecordSet(
 
 /** Whether a record sorts after the cursor's position. */
 export function isAfterCursor(
-  record: Pick<SpaceRecord, "repo" | "collection" | "rkey">,
+  record: Pick<RecordRef, "repo" | "collection" | "rkey">,
   cursor: RecordCursor,
 ): boolean {
   if (record.repo !== cursor.repo) return record.repo > cursor.repo;
@@ -393,6 +540,115 @@ export function isAfterCursor(
     return record.collection > cursor.collection;
   }
   return record.rkey > cursor.rkey;
+}
+
+/** The key a ref or folded record sits at. */
+function recordKey(record: Pick<RecordRef, "repo" | "collection" | "rkey">): string {
+  return `${record.repo}\u0000${record.collection}\u0000${record.rkey}`;
+}
+
+/** Split a list into chunks of at most `size`. */
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+/**
+ * The records of refs written by exactly one change, read back by primary key.
+ *
+ * `idx` is the position the fold recorded for the record's last change, and one
+ * applied change means there is nothing to merge: the row's body is the record.
+ */
+async function singleChangeRecords(
+  space: string,
+  refs: readonly RecordRef[],
+): Promise<FoldedRecord[]> {
+  const out: FoldedRecord[] = [];
+  const db = openEventsDb();
+
+  for (const batch of chunk(refs, LOOKUP_ROWS)) {
+    const places = batch.map(() => "?").join(", ");
+    const rows = await db
+      .query(
+        `select ${ROW_COLUMNS}
+           from record_changes
+          where stream_id = ? and idx in (${places})
+          order by idx, ord`,
+      )
+      .all<RawRow>(space, ...batch.map((ref) => ref.idx));
+
+    const at = new Map(rows.map((row) => [`${row.idx}\u0000${row.ord}`, row]));
+    for (const ref of batch) {
+      const row = at.get(`${ref.idx}\u0000${ref.ord}`);
+      if (row === undefined) {
+        throw new Error(
+          `record ${ref.collection}/${ref.rkey} lost the change at ${ref.idx}`,
+        );
+      }
+      out.push({
+        repo: ref.repo,
+        collection: ref.collection,
+        rkey: ref.rkey,
+        record: changeBody(toChangeRow(space, row)),
+        orderStamp: row.order_stamp,
+        ops: 1,
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * The records of refs a single patch did not fully write, read back from every
+ * change that wrote them.
+ *
+ * The fold remembered each such record's change positions, so these are
+ * primary-key reads: no scan of the partition, and no assumption about what a
+ * lone patch means. Rows are applied in log order through the same folder the
+ * full fold uses, which is what resolves an entry patch against the record it
+ * patches.
+ */
+async function replayedRecords(
+  space: string,
+  refs: readonly RecordRef[],
+): Promise<FoldedRecord[]> {
+  const wanted = new Set(refs.map(recordKey));
+  const places = new Set<string>();
+  for (const ref of refs) {
+    const positions = ref.positions ?? [[ref.idx, ref.ord] as const];
+    for (const [idx, ord] of positions) places.add(`${idx}\u0000${ord}`);
+  }
+  const idxs = [...new Set([...places].map((place) => Number(place.split("\u0000")[0])))];
+
+  const rows: RawRow[] = [];
+  const db = openEventsDb();
+  for (const batch of chunk(idxs, LOOKUP_ROWS)) {
+    const marks = batch.map(() => "?").join(", ");
+    rows.push(
+      ...(await db
+        .query(
+          `select ${ROW_COLUMNS}
+             from record_changes
+            where stream_id = ? and idx in (${marks})
+            order by idx, ord`,
+        )
+        .all<RawRow>(space, ...batch)),
+    );
+  }
+  rows.sort((a, b) => a.idx - b.idx || a.ord - b.ord);
+
+  const folder = createRecordFolder();
+  for (const row of rows) {
+    if (places.has(`${row.idx}\u0000${row.ord}`)) {
+      folder.apply(toChangeRow(space, row));
+    }
+  }
+
+  return folder.finish().filter((folded) => wanted.has(recordKey(folded)));
 }
 
 /** One folded record in the shape the endpoint serves, or a corrupt-row error. */
@@ -412,6 +668,41 @@ function toSpaceRecord(folded: FoldedRecord): SpaceRecord {
   };
 }
 
+/** Read the bodies of a page's records and state them as lexicon records. */
+async function materializePage(
+  space: string,
+  snapshot: number,
+  page: readonly RecordRef [],
+): Promise<SpaceRecord[]> {
+  const byKey = new Map<string, FoldedRecord>();
+  // A lone `create` is the record; a lone patch is not, and one entry-patched
+  // kind (the federation grants) is only ever written as a patch.
+  for (const folded of await singleChangeRecords(
+    space,
+    page.filter((ref) => ref.ops === 1 && ref.lastOp === "create"),
+  )) {
+    byKey.set(recordKey(folded), folded);
+  }
+  const edited = page.filter(
+    (ref) => ref.ops !== 1 || ref.lastOp !== "create",
+  );
+  if (edited.length > 0) {
+    for (const folded of await replayedRecords(space, edited)) {
+      byKey.set(recordKey(folded), folded);
+    }
+  }
+
+  return page.map((ref) => {
+    const folded = byKey.get(recordKey(ref));
+    if (folded === undefined) {
+      throw new Error(
+        `record ${ref.collection}/${ref.rkey} is in the fold but could not be replayed`,
+      );
+    }
+    return toSpaceRecord(folded);
+  });
+}
+
 /** How a page narrows the set, and where it starts. */
 export interface RecordPageOptions {
   readonly repo?: string;
@@ -425,38 +716,35 @@ export interface RecordPageOptions {
  *
  * `repo` and `collection` narrow what a page returns, not what was folded: a
  * record re-homed by an edit is still folded from every row that touched it.
- * Only the page's records are turned into lexicon shape, so the rest of the
- * set costs its folded bodies and nothing more.
+ * Only the page's records are read back and turned into lexicon shape.
  */
-export function pageRecords(
+export async function pageRecords(
   set: SpaceRecordSet,
   opts: RecordPageOptions,
-): { records: SpaceRecord[]; cursor?: RecordCursor } {
-  const matching: FoldedRecord[] = [];
-  for (const record of set.records) {
-    if (opts.repo !== undefined && record.repo !== opts.repo) continue;
-    if (
-      opts.collection !== undefined &&
-      record.collection !== opts.collection
-    ) {
+): Promise<{ records: SpaceRecord[]; cursor?: RecordCursor }> {
+  const matching: RecordRef[] = [];
+  for (const ref of set.refs) {
+    if (opts.repo !== undefined && ref.repo !== opts.repo) continue;
+    if (opts.collection !== undefined && ref.collection !== opts.collection) {
       continue;
     }
-    if (opts.cursor !== undefined && !isAfterCursor(record, opts.cursor)) {
+    if (opts.cursor !== undefined && !isAfterCursor(ref, opts.cursor)) {
       continue;
     }
-    matching.push(record);
+    matching.push(ref);
     // One past the limit is all it takes to know a cursor is owed.
     if (matching.length > opts.limit) break;
   }
 
-  const page = matching.slice(0, opts.limit).map(toSpaceRecord);
-  const last = matching[opts.limit - 1];
+  const page = matching.slice(0, opts.limit);
+  const records = await materializePage(set.space, set.snapshot, page);
+  const last = page[page.length - 1];
   if (last === undefined || matching.length <= opts.limit) {
-    return { records: page };
+    return { records };
   }
 
   return {
-    records: page,
+    records,
     cursor: {
       snapshot: set.snapshot,
       repo: last.repo,

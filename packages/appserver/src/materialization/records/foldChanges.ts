@@ -146,7 +146,7 @@ function applyEntryPatch(
  * Kept as a function rather than inlined because a malformed body has to name
  * the row it came from, and the message is only worth writing once.
  */
-function bodyOf(row: RecordChangeRow): Readonly<Record<string, unknown>> {
+export function changeBody(row: RecordChangeRow): Readonly<Record<string, unknown>> {
   if (row.body === null) {
     throw new Error(
       `record change: ${row.op} row ${row.collection}/${row.rkey} carries no body`,
@@ -230,7 +230,7 @@ export function createRecordFolder(): RecordFolder {
       return;
     }
 
-    const body = bodyOf(row);
+    const body = changeBody(row);
     const entryRule = ENTRY_PATCHED[row.collection];
     let record: Readonly<Record<string, unknown>>;
     if (row.op !== "update") {

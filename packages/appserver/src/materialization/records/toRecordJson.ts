@@ -129,7 +129,7 @@ function expressible(
  * log says.
  */
 function profileRecord(folded: FoldedRecord): RecordJson {
-  const reason = profileRefusal(folded);
+  const reason = refusalOf(folded.collection, folded.rkey, folded.record);
   if (reason !== undefined) return { ok: false, reason };
 
   const body: Record<string, unknown> = {};
@@ -140,27 +140,25 @@ function profileRecord(folded: FoldedRecord): RecordJson {
 }
 
 /**
- * Why a folded record cannot be stated as its lexicon record, or `undefined`
- * when it can.
+ * Why a body cannot be stated as its collection's record, or `undefined` when
+ * it can.
  *
  * The tally of records a migration would lose needs this answer without the
  * record, so it is a separate read of the same rules `toRecordJson` applies —
  * counting a large space must not build a JSON copy of every record it counts.
  */
-export function refusalOf(folded: FoldedRecord): string | undefined {
-  const kind = KIND_BY_COLLECTION[folded.collection];
+export function refusalOf(
+  collection: string,
+  rkey: string,
+  body: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const kind = KIND_BY_COLLECTION[collection];
   if (kind === undefined) {
-    throw new Error(
-      `record ${folded.collection}/${folded.rkey} names no record kind`,
-    );
+    throw new Error(`record ${collection}/${rkey} names no record kind`);
   }
   if (kind !== "profile") return undefined;
-  return profileRefusal(folded);
-}
 
-/** The profile fields the record has no place for, as a reason, if any. */
-function profileRefusal(folded: FoldedRecord): string | undefined {
-  const unplaceable = Object.entries(folded.record)
+  const unplaceable = Object.entries(body)
     .filter(
       ([field, value]) =>
         PROFILE_FIELDS[field] === undefined && value !== undefined && value !== null,

@@ -58,7 +58,7 @@ export const adminGetSpaceRecordsHandler: QueryHandler<
     rawCursor === undefined ? undefined : decodeRecordCursor(rawCursor);
 
   const set = await loadSpaceRecordSet(space, cursor?.snapshot);
-  const { records, cursor: next } = pageRecords(set, {
+  const { records, cursor: next } = await pageRecords(set, {
     repo,
     collection,
     cursor,
