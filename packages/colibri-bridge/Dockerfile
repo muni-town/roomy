@@ -28,8 +28,10 @@ WORKDIR /app
 
 COPY --from=builder /build/packages/colibri-bridge/dist ./dist
 
+# The SQLite store lives on a persistent volume mounted at /data. The volume is
+# created by the platform (a Railway volume attached to the service), not by the
+# image: Railway's builder rejects a VOLUME instruction.
 ENV DATA_DIR=/data
-VOLUME ["/data"]
 
 ENTRYPOINT ["bun", "dist/cli.js"]
 CMD ["serve"]
