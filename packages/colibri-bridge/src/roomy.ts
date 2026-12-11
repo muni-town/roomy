@@ -1,12 +1,10 @@
 /**
  * Reading a Roomy space's records and profiles.
- *
- * The export uses the appserver's admin record endpoint, which serves a
- * space's folded records to a DID on its allowlist. That is the same surface
- * the migration was validated against: it needs no database access and no
- * materialisation of its own.
+ * The export uses the appserver's record endpoint, which serves a space's
+ * folded records to an admin of that space (or an appserver operator). That is
+ * the same surface the migration was validated against: it needs no database
+ * access and no materialisation of its own.
  */
-
 import { AtpAgent } from "@atproto/api";
 import { transport } from "@roomy-space/sdk";
 

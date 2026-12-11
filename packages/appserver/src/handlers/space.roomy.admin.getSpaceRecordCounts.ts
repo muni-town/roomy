@@ -1,5 +1,6 @@
 /**
- * XRPC: space.roomy.admin.getSpaceRecordCounts (query, admin-only).
+ * XRPC: space.roomy.admin.getSpaceRecordCounts (query, operator or
+ * space-admin).
  *
  * The tallies the record browser's tree and its "cannot be expressed" panel
  * need (`docs/plans/record-migration.md` §4 P3): how many records a space's
@@ -12,12 +13,12 @@
  * badge and the list it opens agree. `total` is the sum of `byKind` and
  * `byRepo`; unexpressible records are outside it and counted separately.
  *
- * Authorisation: admin allowlist (`APPSERVER_ADMIN_DIDS`), matching the other
- * `space.roomy.admin.*` queries.
+ * Authorisation: an appserver operator (`APPSERVER_ADMIN_DIDS`) or an admin
+ * of the space, matching `getSpaceRecords`.
  */
 
-import { requireAdmin } from "../admin.ts";
 import { requireString } from "../xrpc/params.ts";
+import { requireSpaceAdminOrOperator } from "../xrpc/authGuards.ts";
 import type { AuthCtx, QueryHandler, QueryParams } from "../xrpc/types.ts";
 import {
   loadSpaceRecordSet,
@@ -48,9 +49,9 @@ export const adminGetSpaceRecordCountsHandler: QueryHandler<
   QueryParams,
   GetSpaceRecordCountsResult
 > = async (params: QueryParams, auth: AuthCtx) => {
-  requireAdmin(auth);
-
   const space = requireString(params, "space");
+  await requireSpaceAdminOrOperator(space, auth.did);
+
   const set = await loadSpaceRecordSet(space);
 
   return {

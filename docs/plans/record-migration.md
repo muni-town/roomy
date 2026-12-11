@@ -117,11 +117,16 @@ today), list them explicitly in the browser under "records that cannot be
 expressed in the author's repo", and count them — the count is the question the
 community needs answered before a migration format is agreed.
 
-**D6 — Who can look.** Recommended: the endpoint requires the appserver admin
-allowlist (`requireAdmin`) in this phase, matching `space.roomy.admin.*`; a
-space-admin variant can follow once the shape is settled, and needs
-`requireSpaceAdminCheck` (currently module-private in `auth/writeAuth.ts:389`)
-exported. The docs site already authenticates as the user with service auth
+**D6 — Who can look.** Decided: `getSpaceRecords` and `getSpaceRecordCounts`
+accept an appserver operator (`APPSERVER_ADMIN_DIDS`) **or an admin of the
+space being read**. A space admin is the party a migration exports for, and
+they can already read every record in their own space through the normal
+queries, so the record view adds no access they did not have. Operators keep
+the cross-space browser. The guard is `requireSpaceAdminOrOperator`
+(`src/xrpc/authGuards.ts`); an operator read never opens the space DB, so a
+never-materialised space still answers with an empty page, while a
+space-admin read of one is a 404.
+The docs site already authenticates as the user with service auth
 (`packages/docs/src/lib/xrpc.ts`), so the browser needs no new auth path.
 
 ## 4. Phases

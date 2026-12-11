@@ -2,7 +2,8 @@
  * Arktype schema for `space.roomy.admin.getSpaceRecords`.
  *
  * Pages a space's change feed folded to the records it currently describes.
- * Admin-only. The cursor is opaque and pins the snapshot, so a continuation
+ * Readable by an admin of the space and by appserver operators. The cursor is
+ * opaque and pins the snapshot, so a continuation
  * returns the same records even after the space is written to.
  */
 import { type } from "arktype";

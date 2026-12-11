@@ -43,7 +43,7 @@
     },
     "main": {
       "type": "query",
-      "description": "Counts for a space's folded records: per kind and per repo for the record browser's tree, plus the records no lexicon can state. Admin-only.",
+      "description": "Counts for a space's folded records: per kind and per repo for the record browser's tree, plus the records no lexicon can state. Readable by an admin of the space and by appserver operators.",
       "parameters": {
         "type": "params",
         "required": ["space"],

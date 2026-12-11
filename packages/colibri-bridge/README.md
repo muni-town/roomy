@@ -36,8 +36,9 @@ Roomy appserver ──(admin record export)──► plan ──► transform �
 - [Bun](https://bun.sh) 1.3+.
 - A Colibri community (Colibri Space) to import into.
 - A DID and signing key for the bridge, published in its DID document.
-- A Roomy account on the appserver's admin allowlist, to read the space's
-  records through `space.roomy.admin.getSpaceRecords`.
+- A Roomy account that administers the space (or holds an appserver operator
+  DID), to read the space's records through
+  `space.roomy.admin.getSpaceRecords`.
 
 ## The bridge identity
 

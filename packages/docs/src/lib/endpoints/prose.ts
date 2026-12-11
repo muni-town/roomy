@@ -966,7 +966,7 @@ export const prose: Record<string, EndpointProse> = {
   "space.roomy.admin.getSpaceRecords": {
     description:
       "One page of the records a space's change feed currently describes, in lexicon shape. The feed is a log of ops and is folded on read, so an edited message holds its edit, a deleted record is gone, and a kind the feed only ever updates appears once. Folded records are cached per (space, latest_event).",
-    auth: "Admin allowlist (APPSERVER_ADMIN_DIDS).",
+    auth: "An admin of the space, or an appserver operator (APPSERVER_ADMIN_DIDS).",
     params: [
       { name: "space", type: "string", required: true, description: "DID of the space whose change feed to read." },
       { name: "repo", type: "string", required: false, description: "Only records whose folded repo is this DID." },
@@ -985,7 +985,7 @@ export const prose: Record<string, EndpointProse> = {
   "space.roomy.admin.getSpaceRecordCounts": {
     description:
       "Counts a space's folded records per kind and per repo for the record browser's tree, plus the folded records no lexicon can state, grouped by collection and reason — the tally a migration format has to answer for.",
-    auth: "Admin allowlist (APPSERVER_ADMIN_DIDS).",
+    auth: "An admin of the space, or an appserver operator (APPSERVER_ADMIN_DIDS).",
     params: [
       { name: "space", type: "string", required: true, description: "DID of the space whose change feed to count." },
     ],

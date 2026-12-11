@@ -3,7 +3,8 @@
  *
  * Counts a space's folded records per kind and per repo for the record
  * browser's tree, plus the folded records no lexicon can state — the tally
- * a migration format has to answer for. Admin-only.
+ * a migration format has to answer for. Readable by an admin of the space and
+ * by appserver operators.
  */
 import { type } from "arktype";
 

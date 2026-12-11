@@ -1,5 +1,5 @@
 /**
- * XRPC: space.roomy.admin.getSpaceRecords (query, admin-only).
+ * XRPC: space.roomy.admin.getSpaceRecords (query, operator or space-admin).
  *
  * One page of the records a space's change feed currently describes, in
  * lexicon shape — the read surface for the record browser
@@ -18,12 +18,13 @@
  * on. Replay it with the same `repo`/`collection` filters: the position is a
  * `(repo, collection, rkey)` in the filtered sequence.
  *
- * Authorisation: admin allowlist (`APPSERVER_ADMIN_DIDS`), matching the other
- * `space.roomy.admin.*` queries.
+ * Authorisation: an appserver operator (`APPSERVER_ADMIN_DIDS`) or an admin
+ * of the space. A space admin reads their own space's record set, which is
+ * what a migration exports.
  */
 
-import { requireAdmin } from "../admin.ts";
 import { optionalInt, optionalString, requireString } from "../xrpc/params.ts";
+import { requireSpaceAdminOrOperator } from "../xrpc/authGuards.ts";
 import type { AuthCtx, QueryHandler, QueryParams } from "../xrpc/types.ts";
 import {
   decodeRecordCursor,
@@ -43,9 +44,9 @@ export const adminGetSpaceRecordsHandler: QueryHandler<
   QueryParams,
   GetSpaceRecordsResult
 > = async (params: QueryParams, auth: AuthCtx) => {
-  requireAdmin(auth);
-
   const space = requireString(params, "space");
+  await requireSpaceAdminOrOperator(space, auth.did);
+
   const repo = optionalString(params, "repo");
   const collection = optionalString(params, "collection");
   const limit = optionalInt(params, "limit", {

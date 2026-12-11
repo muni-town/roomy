@@ -27,7 +27,7 @@
     },
     "main": {
       "type": "query",
-      "description": "Page a space's change feed as the current records it describes. Admin-only. The feed is partitioned by the space's stream in the event-log DB and folded on read; the cursor carries the snapshot the page was folded under, so pagination is stable while the space is written to.",
+      "description": "Page a space's change feed as the current records it describes. Readable by an admin of the space and by appserver operators. The feed is partitioned by the space's stream in the event-log DB and folded on read; the cursor carries the snapshot the page was folded under, so pagination is stable while the space is written to.",
       "parameters": {
         "type": "params",
         "required": ["space"],

@@ -297,14 +297,48 @@ describe("space.roomy.admin.getSpaceRecords", () => {
     expect(res.status).toBe(400);
   });
 
-  test("non-admin callers are refused", async () => {
+  test("a space admin who is not an operator reads the space's records", async () => {
     const ctx = await startAppserver();
     await seedSpaceWithRecords(ctx);
+
+    // USER holds this space's admin edge; the allowlist names only ADMIN.
+    const res = await ctx.authedFetch(USER)(
+      `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecords?space=${encodeURIComponent(SPACE)}`,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as RecordsPage;
+    expect(body.records).toHaveLength(3);
+  });
+
+  test("a member who is not a space admin is refused", async () => {
+    const ctx = await startAppserver();
+    await seedSpaceWithRecords(ctx);
+    seedSpace(ctx.db, SPACE, OTHER);
 
     const res = await ctx.authedFetch(OTHER)(
       `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecords?space=${encodeURIComponent(SPACE)}`,
     );
     expect(res.status).toBe(403);
+  });
+
+  test("anonymous callers are refused", async () => {
+    const ctx = await startAppserver();
+    await seedSpaceWithRecords(ctx);
+
+    const res = await ctx.anonFetch(
+      `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecords?space=${encodeURIComponent(SPACE)}`,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  test("a space the appserver does not know is a 404, not a new DB", async () => {
+    const ctx = await startAppserver();
+    await seedSpaceWithRecords(ctx);
+
+    const res = await ctx.authedFetch(USER)(
+      `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecords?space=${encodeURIComponent("did:web:no-such-space.example")}`,
+    );
+    expect(res.status).toBe(404);
   });
 });
 
@@ -339,14 +373,27 @@ describe("space.roomy.admin.getSpaceRecordCounts", () => {
     expect(body.unexpressible).toEqual({ total: 0, entries: [] });
   });
 
-  test("non-admin callers are refused", async () => {
+  test("a space admin who is not an operator counts the space's records", async () => {
+    const ctx = await startAppserver();
+    await seedSpaceWithRecords(ctx);
+
+    const res = await ctx.authedFetch(USER)(
+      `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecordCounts?space=${encodeURIComponent(SPACE)}`,
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.space).toBe(SPACE);
+    expect(body.total).toBe(3);
+  });
+
+  test("anonymous callers are refused", async () => {
     const ctx = await startAppserver();
     await seedSpaceWithRecords(ctx);
 
     const res = await ctx.anonFetch(
       `${ctx.baseUrl}/xrpc/space.roomy.admin.getSpaceRecordCounts?space=${encodeURIComponent(SPACE)}`,
     );
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(401);
   });
 });
 
