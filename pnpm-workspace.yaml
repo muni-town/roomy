@@ -6,6 +6,7 @@ packages:
   - packages/sdk
   - packages/discord-bridge
   - packages/cli
+  - packages/colibri-bridge
   - packages/tsconfig
 
 onlyBuiltDependencies:

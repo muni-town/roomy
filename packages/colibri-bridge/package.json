@@ -1,0 +1,29 @@
+{
+	"name": "@roomy/colibri-bridge",
+	"version": "0.1.0",
+	"private": true,
+	"license": "MPL-2.0",
+	"type": "module",
+	"description": "Bridge a Roomy space's records into a Colibri community, and keep it current",
+	"scripts": {
+		"start": "bun run src/cli.ts",
+		"build": "bun build src/cli.ts --target=bun --outdir=dist",
+		"test": "bun test",
+		"typecheck": "tsc --noEmit",
+		"format": "pnpx @biomejs/biome format --write",
+		"lint": "pnpx @biomejs/biome lint --diagnostic-level=hint"
+	},
+	"dependencies": {
+		"@atproto/api": "^0.14.22",
+		"@atproto/crypto": "^0.4.2",
+		"@roomy-space/sdk": "workspace:*"
+	},
+	"devDependencies": {
+		"@repo/tsconfig": "workspace:*",
+		"@types/bun": "latest",
+		"typescript": "^5.8.3"
+	},
+	"engines": {
+		"node": "^22.15.0"
+	}
+}

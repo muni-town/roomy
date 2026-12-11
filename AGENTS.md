@@ -24,6 +24,7 @@ roomy/
 │   ├── design/           # @roomy/design — Shared design system, components, and icons
 │   ├── sdk/              # @roomy-space/sdk - Core SDK for Roomy clients
 │   ├── discord-bridge/   # Discord↔Roomy bridge service
+│   ├── colibri-bridge/   # Migrates a Roomy space's records into a Colibri community
 │   ├── docs/             # Interactive API docs + admin dashboard (SvelteKit, XRPC playground)
 │   ├── roomy-cli/        # CLI tool (placeholder)
 │   └── tsconfig/         # Shared TypeScript configuration
