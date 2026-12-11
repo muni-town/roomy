@@ -1,16 +1,14 @@
 /**
  * The bridge's command line.
  *
- * One binary, one command per operational step: publish the identity, pair
- * with a community, run the migration, verify it, keep it current, or serve
- * the DID document.
+ * One binary, one command per operational step: pair with a community, run the
+ * migration, verify it, keep it current, or serve the HTTP API.
  */
 
 import { ColibriClient } from "./colibri.ts";
 import { asTargetConfig, loadConfig } from "./config.ts";
 import { loadBridgeAuth } from "./identity.ts";
 import { Importer, type ImportOptions } from "./importer.ts";
-import { didDocument } from "./jwt.ts";
 import { logger } from "./log.ts";
 import { relay } from "./relay.ts";
 import { serve } from "./server.ts";
@@ -20,13 +18,12 @@ import { verify } from "./verify.ts";
 const USAGE = `colibri-bridge <command> [flags]
 
 Commands
-  did          print the DID document to serve at /.well-known/did.json
   pair         create a pairing code (--redeem to redeem it as the admin)
   config       list this bridge's registrations
   import       migrate the Roomy space into the community
   verify       compare the source space with the imported channels
   relay        keep the community current (--interval seconds, --once)
-  serve        serve the DID document, health, and POST /pair
+  serve        serve health and the pairing/migration API
   status       show local state
 
 Import flags
@@ -93,17 +90,6 @@ async function main(): Promise<void> {
 			case "-h":
 				console.log(USAGE);
 				return;
-
-			case "did": {
-				const auth = await loadBridgeAuth(config.bridge);
-				if (auth.identity === undefined) {
-					throw new Error(
-						"BRIDGE_DID and BRIDGE_PRIVATE_KEY are required to print a DID document",
-					);
-				}
-				console.log(JSON.stringify(didDocument(auth.identity), null, 2));
-				return;
-			}
 
 			case "pair": {
 				const auth = await loadBridgeAuth(config.bridge);

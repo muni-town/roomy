@@ -1,55 +1,52 @@
 /**
  * How the bridge proves it is the bridge.
  *
- * Two deployments are supported. A **local key** is the production shape: the
- * bridge's DID document publishes a secp256k1 key, and it signs one service-auth
- * JWT per call. An **account** lets a normal atproto account act as the bridge,
- * with its PDS minting the tokens — useful when no publicly resolvable DID can
- * be served, because the account's own DID is already resolvable.
+ * The bridge is one atproto account. Its PDS signs a service-auth JWT per call,
+ * addressed to whichever AppView the call targets: `aud` = the Colibri AppView
+ * for content writes, `aud` = the Roomy appserver for the space export. Nothing
+ * else is needed — no local key, no second reading credential.
  *
- * Either way the token is verified by Colibri against the bridge DID's key; the
- * only difference is who holds the signing key.
+ * The same account is also used by the Discord bridge, so one deployment
+ * credential covers both services.
  */
 
 import { AtpAgent } from "@atproto/api";
 import { transport } from "@roomy-space/sdk";
-import type { BridgeIdentitySettings } from "./config.ts";
-import { type BridgeIdentity, loadIdentity, serviceJwt } from "./jwt.ts";
+import type { BridgeSettings } from "./config.ts";
 import { resolvePds } from "./pds.ts";
 
 const { ServiceAuthClient } = transport;
 
 export interface BridgeAuth {
 	readonly did: string;
-	/** Present only for a local-key bridge; the account's DID document is its PDS's. */
-	readonly identity?: BridgeIdentity;
-	/** One service-auth JWT for a Colibri call. */
+	/** One logged-in session; both AppViews are addressed through it. */
+	readonly serviceAuth: InstanceType<typeof ServiceAuthClient>;
+	/** One service-auth JWT for a call to `aud` with method `nsid`. */
 	token(nsid: string, aud: string): Promise<string>;
 }
 
 export async function loadBridgeAuth(
-	settings: BridgeIdentitySettings,
+	settings: BridgeSettings,
 ): Promise<BridgeAuth> {
-	if (settings.did !== undefined && settings.privateKey !== undefined) {
-		const identity = await loadIdentity(settings.did, settings.privateKey);
-		return {
-			did: identity.did,
-			identity,
-			token: (nsid, aud) => serviceJwt(identity, { aud, lxm: nsid }),
-		};
-	}
-	const { identifier, appPassword, pds } = settings;
-	if (identifier === undefined || appPassword === undefined) {
-		throw new Error("the bridge has neither a local key nor an account");
-	}
-	const agent = new AtpAgent({ service: await resolvePds(identifier, pds) });
-	await agent.login({ identifier, password: appPassword });
+	const agent = new AtpAgent({
+		service: await resolvePds(settings.did, settings.pds),
+	});
+	await agent.login({
+		identifier: settings.did,
+		password: settings.appPassword,
+	});
 	if (agent.did === undefined) {
 		throw new Error("the bridge account did not log in");
 	}
-	const auth = new ServiceAuthClient(agent);
+	if (settings.did.startsWith("did:") && agent.did !== settings.did) {
+		throw new Error(
+			`the app password belongs to ${agent.did}, not ${settings.did}`,
+		);
+	}
+	const serviceAuth = new ServiceAuthClient(agent);
 	return {
 		did: agent.did,
-		token: (nsid, aud) => auth.getToken(aud, nsid),
+		serviceAuth,
+		token: (nsid, aud) => serviceAuth.getToken(aud, nsid),
 	};
 }

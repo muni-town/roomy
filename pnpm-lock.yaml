@@ -308,9 +308,6 @@ importers:
       '@atproto/api':
         specifier: ^0.14.22
         version: 0.14.22
-      '@atproto/crypto':
-        specifier: ^0.4.2
-        version: 0.4.5
       '@roomy-space/sdk':
         specifier: workspace:*
         version: link:../sdk

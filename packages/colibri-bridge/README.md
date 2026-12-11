@@ -9,15 +9,16 @@ the original author's name and avatar with Colibri's "via Roomy" badge. That is
 the supported shape for content whose authors do not have Colibri accounts —
 they are not members and cannot have records of their own.
 
-## How it is split across two credentials
+## Identities
 
-Colibri authorizes two different things with two different identities, and the
-bridge follows that split:
+The bridge acts as **one atproto account**. Its PDS signs the service-auth
+JWTs for everything it does on Colibri's and Roomy's behalf:
 
 | Work | Credential | Signed by |
 |---|---|---|
+| Read the space's records (`space.roomy.admin.getSpaceRecords`, profiles) | the bridge account | its PDS, addressed to the Roomy appserver |
+| Post messages, reactions, images, avatars | the bridge account | its PDS, addressed to the Colibri AppView |
 | Create categories, channels, threads; redeem the pairing code; open channels to the bridge | the space admin, in their browser, or a community manager (`COLIBRI_ADMIN_*`) for the CLI | their PDS mints a service-auth token |
-| Post messages, reactions, images, avatars | the bridge identity (local key or account) | the bridge's key, or its PDS |
 
 The bridge never holds a user's password. In the browser flow the admin does
 the structure work themselves and the bridge only writes content; the
@@ -36,43 +37,30 @@ Roomy appserver ──(admin record export)──► plan ──► transform �
 
 - [Bun](https://bun.sh) 1.3+.
 - A Colibri community (Colibri Space) to import into.
-- A bridge identity: a DID and signing key published in its DID document, or a
-  normal atproto account (see below).
-- A Roomy account that administers the space (or holds an appserver operator
-  DID), to read the space's records through
-  `space.roomy.admin.getSpaceRecords`.
+- An atproto account for the bridge (see below). The Discord bridge uses the
+  same account, so one credential covers both services.
+- That account must be able to read the space: either an appserver operator
+  DID (any space) or an admin of the space being imported.
 
-## The bridge identity
+## The bridge account
 
-The bridge is a DID with a signing key; it has no PDS and stores no records.
-Colibri verifies every bridge call by resolving that DID and checking the JWT
-signature, so the published key must match `BRIDGE_PRIVATE_KEY`.
+The bridge logs in as a normal atproto account and asks its PDS for one
+service-auth JWT per call, addressed to the receiving AppView. Colibri verifies
+the token against the account's DID; the account's DID is also the `bridge` in
+every `bridge.registration` it creates. Nothing is stored on the account's
+repo: records are authored by the community account, and the account's local
+SQLite store holds only mapping and idempotency state.
 
-**did:web** (recommended for production):
-
-1. Generate a key: `openssl rand -hex 32` (or any secp256k1 secret).
-2. Set `BRIDGE_DID=did:web:bridge.example.com` and the key.
-3. Run `bun run src/cli.ts did` and serve the printed document at
-   `https://bridge.example.com/.well-known/did.json`. `bun run src/cli.ts serve`
-   does this, plus `/health`, and a token-guarded `POST /pair`.
-
-**did:plc**: any account whose signing key you control can be the bridge; put
-the key's `did:key` in the account's `atproto` verification method.
-
-**Account mode.** A bridge can also be a normal atproto account: set
-`BRIDGE_IDENTIFIER` and `BRIDGE_APP_PASSWORD` instead of a key, and the account's
-PDS mints the service-auth tokens. The account's DID becomes the registration's
-bridge. This needs no publicly resolvable DID document, which makes it the
-practical mode for trials; a dedicated `did:web` key is still the production
-shape.
+Use `ATPROTO_BRIDGE_DID` and `ATPROTO_BRIDGE_APP_PASSWORD`. The PDS is resolved
+from the DID; `ATPROTO_BRIDGE_PDS` overrides that when resolution is not
+possible.
 
 ## Configure
 
 Copy `.env.example` and fill it in.
 
-- Every mode needs exactly one bridge identity — `BRIDGE_DID` +
-  `BRIDGE_PRIVATE_KEY`, or `BRIDGE_IDENTIFIER` + `BRIDGE_APP_PASSWORD` — and
-  `ROOMY_IDENTIFIER` + `ROOMY_APP_PASSWORD`.
+- `ATPROTO_BRIDGE_DID` + `ATPROTO_BRIDGE_APP_PASSWORD` are the only identity
+  the bridge needs, for both Colibri writes and Roomy reads.
 - The CLI commands (`import`, `verify`, `relay`, `pair`) also need
   `ROOMY_SPACE` and `COLIBRI_COMMUNITY`.
 - `serve` does not: each migration request names its own space and community.
@@ -127,9 +115,8 @@ missing. Flags: `--no-structure`, `--no-avatars`, `--no-images`, `--max <n>`.
 
 ## Serve the migration API
 
-`bun run src/cli.ts serve` runs the multi-migration service. It needs a bridge
-identity and the Roomy reader account; it does not need a space or community in
-the environment.
+`bun run src/cli.ts serve` runs the multi-migration service. It needs the
+bridge account; it does not need a space or community in the environment.
 
 | Endpoint | Caller | Purpose |
 |---|---|---|
@@ -184,13 +171,12 @@ idempotency and rate-limit handling. It does not create structure; run
 
 | Command | Purpose |
 |---|---|
-| `did` | Print the DID document to host |
 | `pair [--redeem]` | Create a pairing code, optionally redeem it |
 | `config` | List this bridge's registrations |
 | `import` | Migrate structure and content |
 | `verify` | Compare source and target per channel |
 | `relay` | Poll the space and post what is new |
-| `serve` | Serve the DID document, health and the migration API |
+| `serve` | Serve health and the migration API |
 | `status` | Show local store counts and registration |
 
 ## Development
@@ -200,7 +186,6 @@ bun test
 bun run typecheck
 ```
 
-Tests cover the transforms (rich text, chunking, system messages), the DID
-document and service-auth JWT, the plan builder's handling of deleted rooms and
-parentless threads, store idempotency, and the migration service's approval
-checks and status transitions.
+Tests cover the transforms (rich text, chunking, system messages), the plan
+builder's handling of deleted rooms and parentless threads, store idempotency,
+and the migration service's approval checks and status transitions.

@@ -35,7 +35,7 @@ export interface VerifyReport {
 
 export async function verify(config: TargetConfig): Promise<VerifyReport> {
 	const auth = await loadBridgeAuth(config.bridge);
-	const roomy = await RoomyClient.connect(config.roomy);
+	const roomy = await RoomyClient.connect(config.roomy, auth.serviceAuth);
 	const store = new Store(`${config.dataDir}/bridge.sqlite`);
 	const colibri = new ColibriClient({
 		colibri: config.colibri,

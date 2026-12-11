@@ -46,16 +46,14 @@ function config(dataDir = "/tmp/colibri-bridge-test"): Config {
 			appviewDid: "did:web:api.colibri.social",
 		},
 		bridge: {
-			did: "did:web:bridge.test",
-			privateKey: "00",
+			did: "did:plc:bridge",
+			appPassword: "secret",
 			platform: "roomy",
 			uploadDelayMs: 0,
 		},
 		roomy: {
 			appviewUrl: "https://appserver.test",
 			appviewDid: "did:web:appserver.test",
-			identifier: "operator.test",
-			appPassword: "secret",
 		},
 		dataDir,
 		server: { host: "127.0.0.1", port: 0 },

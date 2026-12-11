@@ -6,8 +6,8 @@
  * split. **Structure** (categories, channels, threads, opening channels to the
  * bridge, redeeming the pairing code) needs a community member with management
  * permissions. **Content** (messages, reactions, images, avatars) is written
- * by the Space account through a `bridge.registration`, signed by the bridge's
- * own key.
+ * by the Space account through a `bridge.registration`, signed by the bridge
+ * account's PDS.
  *
  * Every step records what it did in the store, so a run interrupted half way
  * through a channel resumes and a second run posts nothing new.
@@ -81,7 +81,7 @@ export class Importer {
 
 	static async create(config: TargetConfig): Promise<Importer> {
 		const auth = await loadBridgeAuth(config.bridge);
-		const roomy = await RoomyClient.connect(config.roomy);
+		const roomy = await RoomyClient.connect(config.roomy, auth.serviceAuth);
 		const store = new Store(`${config.dataDir}/bridge.sqlite`);
 		const importer = new Importer(config, roomy, store);
 		importer.#bridgeDid = auth.did;

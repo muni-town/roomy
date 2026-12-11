@@ -1,8 +1,8 @@
 /**
  * The bridge's HTTP surface.
  *
- * A `did:web` bridge needs one public endpoint — its DID document. The same
- * server exposes:
+ * The bridge is an atproto account, so its DID document is served by its PDS.
+ * This server exposes:
  *
  *   - `GET  /health`
  *   - `POST /pairings`  mint a pairing code for a Roomy space (no auth: the
@@ -24,7 +24,6 @@ import { ColibriClient } from "./colibri.ts";
 import type { Config } from "./config.ts";
 import { loadBridgeAuth } from "./identity.ts";
 import { isRecord } from "./json.ts";
-import { didDocument } from "./jwt.ts";
 import { logger } from "./log.ts";
 import {
 	isDid,
@@ -87,19 +86,6 @@ export async function serve(
 	const migrations = options.migrations ?? new MigrationService({ config });
 	const limiter = new PairingLimiter(20, 10 * 60 * 1000);
 
-	const didHost =
-		auth.identity === undefined
-			? undefined
-			: auth.did.startsWith("did:web:")
-				? auth.did.slice("did:web:".length).replace(/:/g, "/")
-				: undefined;
-	if (auth.identity !== undefined && didHost === undefined) {
-		logger.warn(
-			"BRIDGE_DID is not did:web; the served document is informational",
-			{ did: auth.did },
-		);
-	}
-
 	const colibri = new ColibriClient({
 		colibri: config.colibri,
 		auth,
@@ -116,29 +102,6 @@ export async function serve(
 
 			if (request.method === "OPTIONS") {
 				return new Response(null, { status: 204, headers: CORS_HEADERS });
-			}
-
-			if (
-				request.method === "GET" &&
-				url.pathname === "/.well-known/did.json"
-			) {
-				if (auth.identity === undefined) {
-					return new Response("this bridge is an account, not a DID document", {
-						status: 404,
-						headers: CORS_HEADERS,
-					});
-				}
-				if (
-					didHost !== undefined &&
-					url.host !== didHost &&
-					url.host.split(":")[0] !== didHost
-				) {
-					logger.warn("DID document requested from a host it does not name", {
-						did: auth.did,
-						host: url.host,
-					});
-				}
-				return Response.json(didDocument(auth.identity));
 			}
 
 			if (request.method === "GET" && url.pathname === "/health") {

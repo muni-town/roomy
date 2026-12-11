@@ -17,21 +17,17 @@ export interface ColibriSettings {
 	readonly community?: string;
 }
 
-export interface BridgeIdentitySettings {
-	/**
-	 * Local-key identity: a DID whose document publishes the bridge's key.
-	 * The production shape — the bridge signs its own service-auth JWTs.
-	 */
-	readonly did?: string;
-	/** Hex-encoded secp256k1 private key. */
-	readonly privateKey?: string;
-	/**
-	 * Account identity: a normal atproto account whose PDS mints the bridge's
-	 * tokens. Useful where no publicly resolvable DID can be served; the
-	 * account's DID becomes the registration's bridge.
-	 */
-	readonly identifier?: string;
-	readonly appPassword?: string;
+/**
+ * The bridge's identity: one atproto account whose PDS signs every service-auth
+ * JWT the bridge presents — to the Colibri AppView for content writes, and to
+ * the Roomy appserver for the space export. The account is the bridge; there is
+ * no second identity.
+ */
+export interface BridgeSettings {
+	/** The account's DID, also the `bridge` in every Colibri registration. */
+	readonly did: string;
+	readonly appPassword: string;
+	/** Override when DID resolution cannot find the PDS. */
 	readonly pds?: string;
 	/** Platform name shown in Colibri's "via …" badge. */
 	readonly platform: string;
@@ -47,13 +43,6 @@ export interface RoomySettings {
 	 * service config, where each migration supplies its own.
 	 */
 	readonly space?: string;
-	/**
-	 * The account that reads the space's records. The export endpoint admits an
-	 * appserver operator (any space) or an admin of the space being read.
-	 */
-	readonly identifier: string;
-	readonly appPassword: string;
-	readonly pds?: string;
 }
 
 export interface AdminSettings {
@@ -70,7 +59,7 @@ export interface ServerSettings {
 
 export interface Config {
 	readonly colibri: ColibriSettings;
-	readonly bridge: BridgeIdentitySettings;
+	readonly bridge: BridgeSettings;
 	readonly roomy: RoomySettings;
 	/** Community admin credentials; absent when structure is done by hand. */
 	readonly admin?: AdminSettings;
@@ -144,38 +133,14 @@ function readAdmin(env: Env): AdminSettings | undefined {
 	};
 }
 
-/**
- * Read exactly one bridge credential mode. A bridge either signs its own
- * service-auth JWTs with a published key, or logs in to a PDS that signs them.
- * Both at once is ambiguous; neither is a bridge that cannot call Colibri.
- */
-function readBridge(env: Env): Partial<BridgeIdentitySettings> {
-	const did = optional(env, "BRIDGE_DID");
-	const privateKey = optional(env, "BRIDGE_PRIVATE_KEY");
-	const identifier = optional(env, "BRIDGE_IDENTIFIER");
-	const appPassword = optional(env, "BRIDGE_APP_PASSWORD");
-	const hasKey = did !== undefined || privateKey !== undefined;
-	const hasAccount = identifier !== undefined || appPassword !== undefined;
-	if (hasKey === hasAccount) {
-		throw new Error(
-			"set exactly one bridge identity: BRIDGE_DID and BRIDGE_PRIVATE_KEY, or BRIDGE_IDENTIFIER and BRIDGE_APP_PASSWORD",
-		);
-	}
-	if (hasKey) {
-		if (did === undefined || privateKey === undefined) {
-			throw new Error("BRIDGE_DID and BRIDGE_PRIVATE_KEY must be set together");
-		}
-		return { did, privateKey };
-	}
-	if (identifier === undefined || appPassword === undefined) {
-		throw new Error(
-			"BRIDGE_IDENTIFIER and BRIDGE_APP_PASSWORD must be set together",
-		);
-	}
+/** The bridge's account. Its PDS signs every service-auth JWT the bridge sends. */
+function readBridge(env: Env): BridgeSettings {
 	return {
-		identifier,
-		appPassword,
-		pds: optional(env, "BRIDGE_PDS"),
+		did: required(env, "ATPROTO_BRIDGE_DID"),
+		appPassword: required(env, "ATPROTO_BRIDGE_APP_PASSWORD"),
+		pds: optional(env, "ATPROTO_BRIDGE_PDS"),
+		platform: optional(env, "BRIDGE_PLATFORM") ?? "roomy",
+		uploadDelayMs: intOr(env, "BRIDGE_UPLOAD_DELAY_MS", 2000),
 	};
 }
 
@@ -203,20 +168,13 @@ export function loadConfig(
 				optional(env, "COLIBRI_APPVIEW_DID") ?? "did:web:api.colibri.social",
 			community: target("COLIBRI_COMMUNITY"),
 		},
-		bridge: {
-			...readBridge(env),
-			platform: optional(env, "BRIDGE_PLATFORM") ?? "roomy",
-			uploadDelayMs: intOr(env, "BRIDGE_UPLOAD_DELAY_MS", 2000),
-		},
+		bridge: readBridge(env),
 		roomy: {
 			appviewUrl:
 				optional(env, "ROOMY_APPVIEW_URL") ?? "https://api.roomy.space",
 			appviewDid:
 				optional(env, "ROOMY_APPVIEW_DID") ?? "did:web:api.roomy.space",
 			space: target("ROOMY_SPACE"),
-			identifier: required(env, "ROOMY_IDENTIFIER"),
-			appPassword: required(env, "ROOMY_APP_PASSWORD"),
-			pds: optional(env, "ROOMY_PDS"),
 		},
 		admin: readAdmin(env),
 		dataDir: optional(env, "DATA_DIR") ?? "./data",

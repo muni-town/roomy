@@ -1,12 +1,13 @@
 /**
  * A typed client for the Colibri AppView.
  *
- * Two callers write here. The **bridge** signs every call with its own key
- * (`social.colibri.beta.bridge.*`). The **admin** is a community owner or
- * manager acting as themselves, whose tokens are minted by their PDS; those
- * calls create structure and manage the registration. Keeping them apart makes
- * it obvious which credential a method needs, because the AppView checks the
- * registration on one side and community permissions on the other.
+ * Two callers write here. The **bridge** is the bridge account, whose PDS mints
+ * the service-auth tokens (`social.colibri.beta.bridge.*`). The **admin** is a
+ * community owner or manager acting as themselves, whose tokens are minted by
+ * their PDS; those calls create structure and manage the registration. Keeping
+ * them apart makes it obvious which credential a method needs, because the
+ * AppView checks the registration on one side and community permissions on the
+ * other.
  *
  * Colibri rate-limits bridged blob uploads, so uploads are paced and every
  * request retries 429s with the server's `Retry-After`.
