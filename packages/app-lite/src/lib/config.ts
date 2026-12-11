@@ -122,7 +122,25 @@ export const CONFIG = {
    */
   matrixBridgeUrl:
     (dynamicEnv.PUBLIC_MATRIX_BRIDGE_URL || "").replace(/\/+$/, "") || null,
+  /**
+   * Colibri's AppView DID. Calls are proxied through the user's PDS with
+   * `atproto-proxy: <did>#colibri_appview`, so only the DID is needed — not
+   * the AppView's URL. The default is Colibri's hosted AppView.
+   */
+  colibriAppviewDid:
+    import.meta.env.VITE_COLIBRI_APPVIEW_DID || "did:web:api.colibri.social",
+  /**
+   * Base URL of the Roomy→Colibri bridge service (packages/colibri-bridge).
+   * The migration page asks it for a pairing code and starts the content
+   * import. Unset hides those steps: the structure can still be created, but
+   * there is no bridge to pair with.
+   */
+  colibriBridgeUrl:
+    (dynamicEnv.PUBLIC_COLIBRI_BRIDGE_URL || "").replace(/\/+$/, "") || null,
 };
+
+/** Whether this build can pair with a bridge and start an import. */
+export const COLIBRI_BRIDGE_CONFIGURED = CONFIG.colibriBridgeUrl !== null;
 
 /**
  * Whether this build can talk to a Matrix bridge at all: it needs an audience

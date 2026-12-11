@@ -16,13 +16,13 @@ import { AtpAgent } from "@atproto/api";
 import { transport } from "@roomy-space/sdk";
 
 import type { AdminSettings, ColibriSettings } from "./config.ts";
-import type { BridgeIdentity } from "./jwt.ts";
+import type { BridgeAuth } from "./identity.ts";
 
 const { ServiceAuthClient } = transport;
 
 type ServiceAuthClient = InstanceType<typeof transport.ServiceAuthClient>;
 
-import { serviceJwt } from "./jwt.ts";
+import { isRecord } from "./json.ts";
 import { resolvePds } from "./pds.ts";
 import { sleep } from "./time.ts";
 
@@ -48,6 +48,8 @@ export interface ThreadView {
 
 export interface RegistrationView {
 	readonly id: string;
+	/** The community the registration belongs to. */
+	readonly community?: string;
 	readonly bridge: string;
 	readonly platform: string;
 	readonly remoteSpace?: string;
@@ -102,7 +104,7 @@ interface RequestInit {
 
 interface ClientOptions {
 	readonly colibri: ColibriSettings;
-	readonly identity: BridgeIdentity;
+	readonly auth: BridgeAuth;
 	readonly admin?: AdminSettings;
 	/** Platform name stored on the registration; shown as "via …". */
 	readonly platform: string;
@@ -110,10 +112,6 @@ interface ClientOptions {
 }
 
 const MAX_ATTEMPTS = 6;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 /** The AppView's error shape, or the raw body when it is not JSON. */
 function errorOf(status: number, body: string): ColibriError {
@@ -201,15 +199,28 @@ export class ColibriClient {
 
 	constructor(private readonly options: ClientOptions) {}
 
+	/**
+	 * The community this client writes to. Absent only on the service-wide
+	 * client the pairing endpoint builds, which never calls a method that
+	 * needs one.
+	 */
+	#community(): string {
+		const community = this.options.colibri.community;
+		if (community === undefined) {
+			throw new Error("this Colibri client has no community configured");
+		}
+		return community;
+	}
+
 	/** A call signed by the bridge identity. */
 	async bridge<T>(
 		nsid: string,
 		init: RequestInit & { readonly query?: boolean } = {},
 	): Promise<T> {
-		const token = await serviceJwt(this.options.identity, {
-			aud: this.options.colibri.appviewDid,
-			lxm: nsid,
-		});
+		const token = await this.options.auth.token(
+			nsid,
+			this.options.colibri.appviewDid,
+		);
 		return request<T>(
 			this.options.colibri.appviewUrl,
 			nsid,
@@ -262,7 +273,7 @@ export class ColibriClient {
 				"social.colibri.beta.bridge.uploadBlob",
 				{
 					params: {
-						community: this.options.colibri.community,
+						community: this.#community(),
 						registration: this.registration(),
 					},
 					raw: { bytes, mime },
@@ -306,7 +317,7 @@ export class ColibriClient {
 	async redeem(code: string): Promise<RegistrationView> {
 		const result = await this.admin<{ registration: RegistrationView }>(
 			"social.colibri.beta.bridge.redeemPairing",
-			{ body: { community: this.options.colibri.community, code } },
+			{ body: { community: this.#community(), code } },
 		);
 		return result.registration;
 	}
@@ -326,7 +337,7 @@ export class ColibriClient {
 	): Promise<unknown> {
 		return this.admin("social.colibri.beta.bridge.update", {
 			body: {
-				community: this.options.colibri.community,
+				community: this.#community(),
 				registration,
 				...update,
 			},
@@ -336,7 +347,7 @@ export class ColibriClient {
 	async listChannels(): Promise<readonly ChannelView[]> {
 		const result = await this.admin<{ channels: readonly ChannelView[] }>(
 			"social.colibri.beta.community.listChannels",
-			{ query: true, params: { community: this.options.colibri.community } },
+			{ query: true, params: { community: this.#community() } },
 		);
 		return result.channels;
 	}
@@ -344,7 +355,7 @@ export class ColibriClient {
 	async listCategories(): Promise<readonly CategoryView[]> {
 		const result = await this.admin<{ categories: readonly CategoryView[] }>(
 			"social.colibri.beta.community.listCategories",
-			{ query: true, params: { community: this.options.colibri.community } },
+			{ query: true, params: { community: this.#community() } },
 		);
 		return result.categories;
 	}
@@ -353,7 +364,7 @@ export class ColibriClient {
 		const result = await this.admin<{
 			category: { rkey: string };
 		}>("social.colibri.beta.category.create", {
-			body: { community: this.options.colibri.community, name },
+			body: { community: this.#community(), name },
 		});
 		return result.category.rkey;
 	}
@@ -367,7 +378,7 @@ export class ColibriClient {
 			"social.colibri.beta.channel.create",
 			{
 				body: {
-					community: this.options.colibri.community,
+					community: this.#community(),
 					type: "social.colibri.beta.channel.text",
 					name: args.name,
 					...(args.description === undefined
@@ -390,7 +401,7 @@ export class ColibriClient {
 			"social.colibri.beta.thread.create",
 			{
 				body: {
-					community: this.options.colibri.community,
+					community: this.#community(),
 					channel: args.channel,
 					name: args.name,
 				},
@@ -401,13 +412,13 @@ export class ColibriClient {
 
 	async deleteChannel(space: string): Promise<void> {
 		await this.admin("social.colibri.beta.channel.delete", {
-			body: { community: this.options.colibri.community, channel: space },
+			body: { community: this.#community(), channel: space },
 		});
 	}
 
 	async deleteCategory(rkey: string): Promise<void> {
 		await this.admin("social.colibri.beta.category.delete", {
-			body: { community: this.options.colibri.community, category: rkey },
+			body: { community: this.#community(), category: rkey },
 		});
 	}
 
@@ -431,21 +442,21 @@ export class ColibriClient {
 	async postMessage(body: Record<string, unknown>): Promise<string> {
 		const result = await this.bridge<{ rkey: string }>(
 			"social.colibri.beta.bridge.postMessage",
-			{ body: { community: this.options.colibri.community, ...body } },
+			{ body: { community: this.#community(), ...body } },
 		);
 		return result.rkey;
 	}
 
 	async addReaction(body: Record<string, unknown>): Promise<void> {
 		await this.bridge("social.colibri.beta.bridge.addReaction", {
-			body: { community: this.options.colibri.community, ...body },
+			body: { community: this.#community(), ...body },
 		});
 	}
 
 	async deleteMessage(space: string, rkey: string): Promise<void> {
 		await this.bridge("social.colibri.beta.bridge.deleteMessage", {
 			body: {
-				community: this.options.colibri.community,
+				community: this.#community(),
 				registration: this.registration(),
 				channel: space,
 				rkey,
@@ -458,7 +469,7 @@ export class ColibriClient {
 			"social.colibri.beta.bridge.replaceAvatar",
 			{
 				body: {
-					community: this.options.colibri.community,
+					community: this.#community(),
 					registration: this.registration(),
 					remoteId,
 					avatar,

@@ -12,7 +12,7 @@
  * implemented either — this is a one-way relay.
  */
 
-import type { Config } from "./config.ts";
+import type { TargetConfig } from "./config.ts";
 import { Importer } from "./importer.ts";
 import { logger } from "./log.ts";
 import { sleep } from "./time.ts";
@@ -24,7 +24,7 @@ export interface RelayOptions {
 }
 
 export async function relay(
-	config: Config,
+	config: TargetConfig,
 	options: RelayOptions,
 ): Promise<void> {
 	const importer = await Importer.create(config);

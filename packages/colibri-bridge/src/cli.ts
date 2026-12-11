@@ -7,9 +7,10 @@
  */
 
 import { ColibriClient } from "./colibri.ts";
-import { loadConfig } from "./config.ts";
+import { asTargetConfig, loadConfig } from "./config.ts";
+import { loadBridgeAuth } from "./identity.ts";
 import { Importer, type ImportOptions } from "./importer.ts";
-import { didDocument, loadIdentity } from "./jwt.ts";
+import { didDocument } from "./jwt.ts";
 import { logger } from "./log.ts";
 import { relay } from "./relay.ts";
 import { serve } from "./server.ts";
@@ -77,7 +78,9 @@ function openStore(dataDir: string): Store {
 
 async function main(): Promise<void> {
 	const { command, flags } = parse(Bun.argv.slice(2));
-	const config = loadConfig();
+	const config = loadConfig(process.env, {
+		requireTarget: command !== "serve",
+	});
 	const store =
 		command === "serve" || command === "relay"
 			? undefined
@@ -92,27 +95,29 @@ async function main(): Promise<void> {
 				return;
 
 			case "did": {
-				const identity = await loadIdentity(
-					config.bridge.did,
-					config.bridge.privateKey,
-				);
-				console.log(JSON.stringify(didDocument(identity), null, 2));
+				const auth = await loadBridgeAuth(config.bridge);
+				if (auth.identity === undefined) {
+					throw new Error(
+						"BRIDGE_DID and BRIDGE_PRIVATE_KEY are required to print a DID document",
+					);
+				}
+				console.log(JSON.stringify(didDocument(auth.identity), null, 2));
 				return;
 			}
 
 			case "pair": {
-				const identity = await loadIdentity(
-					config.bridge.did,
-					config.bridge.privateKey,
-				);
+				const auth = await loadBridgeAuth(config.bridge);
 				const client = new ColibriClient({
 					colibri: config.colibri,
-					identity,
+					auth,
 					admin: config.admin,
 					platform: config.bridge.platform,
 					uploadDelayMs: config.bridge.uploadDelayMs,
 				});
-				const pairing = await client.pair(config.roomy.space, "Roomy");
+				const pairing = await client.pair(
+					asTargetConfig(config).roomy.space,
+					"Roomy",
+				);
 				logger.info("pairing code", { ...pairing });
 				if (flags.get("redeem") === true) {
 					const registration = await client.redeem(pairing.code);
@@ -127,14 +132,11 @@ async function main(): Promise<void> {
 			}
 
 			case "config": {
-				const identity = await loadIdentity(
-					config.bridge.did,
-					config.bridge.privateKey,
-				);
+				const auth = await loadBridgeAuth(config.bridge);
 				const registration = store?.meta("registration");
 				const client = new ColibriClient({
 					colibri: config.colibri,
-					identity,
+					auth,
 					admin: config.admin,
 					platform: config.bridge.platform,
 					uploadDelayMs: config.bridge.uploadDelayMs,
@@ -146,7 +148,7 @@ async function main(): Promise<void> {
 			}
 
 			case "import": {
-				const importer = await Importer.create(config);
+				const importer = await Importer.create(asTargetConfig(config));
 				try {
 					const options: ImportOptions = {
 						dryRun: flags.get("dry-run") === true,
@@ -164,7 +166,7 @@ async function main(): Promise<void> {
 			}
 
 			case "verify": {
-				const report = await verify(config);
+				const report = await verify(asTargetConfig(config));
 				console.log(
 					JSON.stringify(
 						{
@@ -186,7 +188,7 @@ async function main(): Promise<void> {
 				const controller = new AbortController();
 				process.on("SIGINT", () => controller.abort());
 				process.on("SIGTERM", () => controller.abort());
-				await relay(config, {
+				await relay(asTargetConfig(config), {
 					intervalSeconds: flagNumber(flags, "interval") ?? 30,
 					once: flags.get("once") === true,
 					signal: controller.signal,

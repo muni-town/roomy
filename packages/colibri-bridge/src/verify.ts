@@ -8,8 +8,8 @@
  */
 
 import { ColibriClient } from "./colibri.ts";
-import type { Config } from "./config.ts";
-import { loadIdentity } from "./jwt.ts";
+import type { TargetConfig } from "./config.ts";
+import { loadBridgeAuth } from "./identity.ts";
 import { logger } from "./log.ts";
 import { buildPlan, type Plan } from "./records.ts";
 import { RoomyClient } from "./roomy.ts";
@@ -33,16 +33,13 @@ export interface VerifyReport {
 	readonly withoutAvatar: number;
 }
 
-export async function verify(config: Config): Promise<VerifyReport> {
-	const identity = await loadIdentity(
-		config.bridge.did,
-		config.bridge.privateKey,
-	);
+export async function verify(config: TargetConfig): Promise<VerifyReport> {
+	const auth = await loadBridgeAuth(config.bridge);
 	const roomy = await RoomyClient.connect(config.roomy);
 	const store = new Store(`${config.dataDir}/bridge.sqlite`);
 	const colibri = new ColibriClient({
 		colibri: config.colibri,
-		identity,
+		auth,
 		admin: config.admin,
 		platform: config.bridge.platform,
 		uploadDelayMs: config.bridge.uploadDelayMs,

@@ -188,6 +188,7 @@
   // hide the page from an admin whose deployment has neither, which is exactly
   // the Matrix-only case.
   const showIntegrationsTab = $derived(meta?.isAdmin ?? false);
+  const showColibriTab = $derived(meta?.isAdmin ?? false);
   const settingsTabs = $derived(
     [
       { slug: "", label: "General" },
@@ -195,6 +196,7 @@
       { slug: "members", label: "Members" },
       ...(showIntegrationsTab ? [{ slug: "integrations", label: "Integrations" }] : []),
       ...(showFederationTab ? [{ slug: "federations", label: "Federation" }] : []),
+      ...(showColibriTab ? [{ slug: "colibri", label: "Colibri" }] : []),
       { slug: "notifications", label: "Notifications" },
       ...(showInvitesTab ? [{ slug: "invites", label: "Invites" }] : []),
     ],

@@ -15,8 +15,9 @@
 
 import { fetchBlob } from "./blobs.ts";
 import { ColibriClient, ColibriError } from "./colibri.ts";
-import type { Config } from "./config.ts";
-import { loadIdentity } from "./jwt.ts";
+import type { TargetConfig } from "./config.ts";
+import { loadBridgeAuth } from "./identity.ts";
+import { isRecord } from "./json.ts";
 import { logger } from "./log.ts";
 import {
 	buildPlan,
@@ -54,10 +55,6 @@ const STARTER_CATEGORIES = new Set(["text channels", "voice channels"]);
 const MAX_AVATAR_BYTES = 1_000_000;
 const MAX_ATTACHMENTS = 10;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 async function blueskyAvatar(did: string): Promise<string | undefined> {
 	try {
 		const response = await fetch(
@@ -74,24 +71,23 @@ async function blueskyAvatar(did: string): Promise<string | undefined> {
 
 export class Importer {
 	#colibri!: ColibriClient;
+	#bridgeDid!: string;
 
 	private constructor(
-		private readonly config: Config,
+		private readonly config: TargetConfig,
 		private readonly roomy: RoomyClient,
 		private readonly store: Store,
 	) {}
 
-	static async create(config: Config): Promise<Importer> {
-		const identity = await loadIdentity(
-			config.bridge.did,
-			config.bridge.privateKey,
-		);
+	static async create(config: TargetConfig): Promise<Importer> {
+		const auth = await loadBridgeAuth(config.bridge);
 		const roomy = await RoomyClient.connect(config.roomy);
 		const store = new Store(`${config.dataDir}/bridge.sqlite`);
 		const importer = new Importer(config, roomy, store);
+		importer.#bridgeDid = auth.did;
 		importer.#colibri = new ColibriClient({
 			colibri: config.colibri,
-			identity,
+			auth,
 			admin: config.admin,
 			platform: config.bridge.platform,
 			uploadDelayMs: config.bridge.uploadDelayMs,
@@ -100,6 +96,38 @@ export class Importer {
 		if (registration !== undefined)
 			importer.#colibri.registrationId = registration;
 		return importer;
+	}
+
+	/**
+	 * Record the structure a client already created in Colibri — categories,
+	 * channels and threads — so the content import maps onto it instead of
+	 * creating a second layout. The mapping is the source room id to the
+	 * Colibri space it became.
+	 */
+	seed(structure: {
+		readonly registration: string;
+		readonly channels: ReadonlyArray<{
+			readonly room: string;
+			readonly space: string;
+			readonly type?: string;
+		}>;
+		readonly threads: ReadonlyArray<{
+			readonly room: string;
+			readonly space: string;
+		}>;
+	}): void {
+		this.store.setMeta("registration", structure.registration);
+		this.#colibri.registrationId = structure.registration;
+		for (const channel of structure.channels) {
+			this.store.setChannel(
+				channel.room,
+				channel.space,
+				channel.type ?? "social.colibri.beta.channel.text",
+			);
+		}
+		for (const thread of structure.threads) {
+			this.store.setThread(thread.room, thread.space);
+		}
 	}
 
 	/** The plan a run would execute, without writing anything. */
@@ -115,7 +143,7 @@ export class Importer {
 			const configuration = await this.#colibri.getConfiguration();
 			const existing = configuration.registrations.find(
 				(candidate) =>
-					candidate.bridge === this.config.bridge.did &&
+					candidate.bridge === this.#bridgeDid &&
 					candidate.remoteSpace === this.config.roomy.space,
 			);
 			if (existing !== undefined) {
@@ -153,7 +181,7 @@ export class Importer {
 				const configuration = await this.#colibri.getConfiguration();
 				const existing = configuration.registrations.find(
 					(candidate) =>
-						candidate.bridge === this.config.bridge.did &&
+						candidate.bridge === this.#bridgeDid &&
 						candidate.remoteSpace === this.config.roomy.space,
 				);
 				if (existing !== undefined) {

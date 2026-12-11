@@ -34,6 +34,8 @@
         return "Integrations";
       case "handle":
         return "Handle";
+      case "colibri":
+        return "Colibri";
       default:
         return "Settings";
     }

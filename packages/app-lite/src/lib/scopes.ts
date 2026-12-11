@@ -179,6 +179,44 @@ const BLOCK_RPC_NSIDS = ["space.roomy.user.refreshBlocks"] as const;
 const BLOCK_RPC_SCOPES = BLOCK_RPC_NSIDS.map((nsid) => `rpc:${nsid}?aud=*`);
 
 /**
+ * The Colibri AppView the settings UI talks to, and the service id its DID
+ * document names for `atproto-proxy`. The browser does not call the AppView
+ * directly: each request is proxied through the user's own PDS, which mints a
+ * service-auth JWT for the appview DID and forwards the call.
+ */
+const colibriAppviewDid = scopeEnv(
+  "VITE_COLIBRI_APPVIEW_DID",
+  "did:web:api.colibri.social",
+);
+export const COLIBRI_APPVIEW_SERVICE = "colibri_appview";
+
+/**
+ * Colibri structure endpoints the space settings page calls as the signed-in
+ * admin. Each is an `rpc:<nsid>?aud=<appview>%23<service>` scope, because the
+ * PDS (and HappyView in front of it) authorizes a proxied call against exactly
+ * that audience.
+ *
+ * Ceiling-only until the HappyView API client is registered for them — see
+ * {@link UNREGISTERED_SCOPES}. The page renders "not available yet" while the
+ * tier is deferred, so an unregistered token is never requested.
+ */
+const COLIBRI_NSIDS = [
+  "social.colibri.beta.actor.listCommunities",
+  "social.colibri.beta.community.listCategories",
+  "social.colibri.beta.community.listChannels",
+  "social.colibri.beta.category.create",
+  "social.colibri.beta.channel.create",
+  "social.colibri.beta.thread.create",
+  "social.colibri.beta.bridge.redeemPairing",
+  "social.colibri.beta.bridge.update",
+  "social.colibri.beta.bridge.listRegistrations",
+] as const;
+export const COLIBRI_SCOPES = COLIBRI_NSIDS.map(
+  (nsid) =>
+    `rpc:${nsid}?aud=${colibriAppviewDid}%23${COLIBRI_APPVIEW_SERVICE}`,
+);
+
+/**
  * Scopes that are declared in the ceiling but NOT yet registered on the
  * deployed HappyView API client — requesting one of these fails.
  *
@@ -198,6 +236,7 @@ export const UNREGISTERED_SCOPES: readonly string[] = [
   ...BLOCK_SCOPES,
   ...BLOCK_RPC_SCOPES,
   ...VOICE_SCOPES,
+  ...COLIBRI_SCOPES,
 ];
 
 /**
@@ -314,6 +353,7 @@ export const REQUESTABLE_SCOPE_SETS = {
 const DEFERRED_SCOPE_SETS = {
   blocks: [...BASE_SCOPES, ...BLOCK_SCOPES, ...BLOCK_RPC_SCOPES].join(" "),
   voice: [...BASE_SCOPES, ...VOICE_SCOPES].join(" "),
+  colibri: [...BASE_SCOPES, ...COLIBRI_SCOPES].join(" "),
 } as const;
 
 /**
@@ -416,6 +456,7 @@ export const FULL_SCOPE_CEILING = [
   ...VOICE_SCOPES,
   "repo:network.cosmik.card?action=create",
   ...DM_SCOPES,
+  ...COLIBRI_SCOPES,
 ].join(" ");
 
 /**

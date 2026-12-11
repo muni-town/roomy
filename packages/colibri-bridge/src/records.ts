@@ -7,6 +7,7 @@
  * Everything here is a pure read of the feed; nothing touches the network.
  */
 
+import { isRecord } from "./json.ts";
 import type { RoomyRecord } from "./roomy.ts";
 import type { Content } from "./transform.ts";
 
@@ -113,10 +114,6 @@ interface Attachments {
 	readonly target?: unknown;
 	readonly uri?: unknown;
 	readonly mimeType?: unknown;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function readContent(value: unknown): Content | undefined {

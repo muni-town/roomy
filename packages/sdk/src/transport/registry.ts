@@ -161,6 +161,14 @@ export const QUERY_SCHEMAS = {
     params: queries.getVoiceActiveCalls.Params,
     response: queries.getVoiceActiveCalls.Response,
   },
+  "space.roomy.admin.getSpaceRecords": {
+    params: queries.getSpaceRecords.Params,
+    response: queries.getSpaceRecords.Response,
+  },
+  "space.roomy.admin.getSpaceRecordCounts": {
+    params: queries.getSpaceRecordCounts.Params,
+    response: queries.getSpaceRecordCounts.Response,
+  },
 } as const;
 
 export const PROCEDURE_SCHEMAS = {
